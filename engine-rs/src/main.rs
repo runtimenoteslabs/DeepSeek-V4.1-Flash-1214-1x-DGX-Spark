@@ -216,6 +216,7 @@ fn main() {
         Some("ds41-shard-mtp") => ds41::shard::shard_mtp(Path::new(&args[2]),Path::new(&args[3]),args[4].parse().expect("rank"),args[5].parse().expect("world")),
         Some("ds41-dspark-golden") => ds41::probe::dspark_golden(Path::new(&args[2]),&args[3],Path::new(&args[4])),
         Some("ds41-shard-pack") => ds41::shard::shard_pack(Path::new(&args[2])),
+        Some("ds41-draft-store") => ds41::draft_cache::store(Path::new(&args[2])),
         Some("ds41-exl3-store") => ds41::shard::exl3_store(Path::new(&args[2]),Path::new(&args[3])),
         Some("ds41-shard-experts-mx") => ds41::shard::shard_experts_mx(Path::new(&args[2])),
         Some("ds41-spec") => ds41::probe::spec(Path::new(&args[2]),&args[3],Path::new(&args[4]),args[5].parse().expect("n_new"),args.get(6).map_or(0.0,|v|v.parse().expect("temperature"))),

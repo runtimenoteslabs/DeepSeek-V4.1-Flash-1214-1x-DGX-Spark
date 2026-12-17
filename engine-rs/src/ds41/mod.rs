@@ -1,5 +1,6 @@
 //! DeepSeek-V4.1-Flash on three DGX Sparks (TP3), docs/07-DeepSeek-V4.1接入与TP3.md.
 pub mod cfg;
+pub mod draft_cache;
 pub mod engram;
 pub mod expert_cache;
 pub mod kern;

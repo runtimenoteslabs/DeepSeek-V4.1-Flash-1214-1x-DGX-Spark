@@ -433,6 +433,7 @@ impl Model {
         let scaled: Vec<f32> = temps.iter().map(|&t| if rs_on() { t } else { t * draft_tscale() }).collect();
         let temps = &scaled[..];
         assert!(self.mtp.is_some(), "DSpark stages not loaded (DS41_MTP=1)");
+        if let Some(dc) = &self.draft_cache { dc.install(false); }
         let c = &self.c;
         let dev = self.dev;
         let blk = c.dspark_block;
@@ -447,6 +448,7 @@ impl Model {
         let e = self.embed_ids(&ids);                        // [R, dim]
         if graph_on() && draft_graph_on() && self.draft_debug.borrow().is_none() {
             let out = self.mtp_draft_graph(seqs, &e, &pos, toks, temps, seeds);
+            if let Some(dc) = &self.draft_cache { dc.note(seqs.len()); }
             static CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if *CHECK.get_or_init(|| std::env::var("DS41_DRAFT_GRAPH_CHECK").as_deref() == Ok("1")) {
                 // the eager loop on the same head logits (the body graph's outputs, untouched by the Markov graph)
@@ -1001,6 +1003,7 @@ impl Model {
             if let Some(w) = &ws { keep.push(w.shallow_clone()); }
             let (mut h, mut pre_mix) = (h0.shallow_clone(), pre0.shallow_clone());
             let mut next_x_pre: Option<Tensor> = None;
+            if let Some(dc) = &self.draft_cache { dc.capture(Some(bsz)); }
             begin_pool(super::mem::GRAPH_POOL).expect("capture begin");
             for (i, layer) in mt.layers.iter().enumerate() {
                 let (a_pre, a_post, a_comb) = self.hc_mixes_jobs(&h, &layer.hc.attn_fn, &layer.hc.attn_scale, &layer.hc.attn_base);
@@ -1025,6 +1028,7 @@ impl Model {
             let xf = match next_x_pre.take() { Some(p) => p, None => Self::hc_pre(&h, &pre_mix) };
             let logits = self.draft_head(&rmsn(&xf, &mt.norm, c.norm_eps));
             end().expect("capture end");
+            if let Some(dc) = &self.draft_cache { dc.capture(None); }
             let sg = Owned::take();
             sg.replay();
             let out = if copy_out { (xf.copy(), logits.copy()) } else { (xf.shallow_clone(), logits.shallow_clone()) };
@@ -1038,6 +1042,7 @@ impl Model {
         }
         let (mut s1, mut s3, mut mid, mut obuf) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let (mut h, mut pre_mix) = (h0.shallow_clone(), pre0.shallow_clone());
+        if let Some(dc) = &self.draft_cache { dc.capture(Some(bsz)); }
         for (i, layer) in mt.layers.iter().enumerate() {
             begin_pool(super::mem::GRAPH_POOL).expect("capture begin");
             let (a_pre, a_post, a_comb) = self.hc_mixes(&h, &layer.hc.attn_fn, &layer.hc.attn_scale, &layer.hc.attn_base);
@@ -1066,6 +1071,7 @@ impl Model {
             pre_mix = f_pre;
             keep.extend([h.shallow_clone(), pre_mix.shallow_clone()]);
         }
+        if let Some(dc) = &self.draft_cache { dc.capture(None); }
         begin_pool(super::mem::GRAPH_POOL).expect("capture begin");
         let xf = Self::hc_pre(&h, &pre_mix);
         let logits = self.draft_head(&rmsn(&xf, &mt.norm, c.norm_eps));

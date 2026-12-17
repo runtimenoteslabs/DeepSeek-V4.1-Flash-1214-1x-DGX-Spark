@@ -585,7 +585,8 @@ pub struct Attn {
 pub struct Experts { w1: Tensor, w1s: Tensor, w3: Tensor, w3s: Tensor, w2: Tensor, w2s: Tensor, packed: Option<[Tensor; 6]> }
 /// Shared expert: w1 and w3 stacked (one GEMV over the same input) and views of them.
 pub struct Mlp { w13: Fp8W, w1: Fp8W, w3: Fp8W, w2: Fp8W }
-pub struct Moe { pub(super) gate: Tensor, bias: Tensor, bias_vl: Option<Tensor>, experts: Experts, shared: Mlp, topk: i64, layer_id: Option<usize> }
+pub struct Moe { pub(super) gate: Tensor, bias: Tensor, bias_vl: Option<Tensor>, experts: Experts, shared: Mlp, topk: i64, layer_id: Option<usize>, /// DSpark stage
+    stage: Option<usize> }
 /// wkv: this rank's 32-row blocks of the output rows (decode: each rank reads its share), a view of `full` (the whole
 /// matrix, kept for the sequence-parallel prefill: each rank projects its own rows over every output, no collective).
 pub struct Engram { wkv: Fp8W, row0: i64, qk: Tensor, full: Fp8W }
@@ -610,6 +611,8 @@ pub struct Model {
     pub(super) embed: Tensor,          // [v1-v0, dim] BF16, this rank's vocabulary rows
     /// DS41_EMBED_HOST=1 (one box): `embed` is empty and the rows come from the checkpoint's mapped file (embed_rows_host).
     embed_host: bool,
+    /// DS41_DRAFT_SLOTS: the draft stages' experts in a small pool, the rest on the SSD.
+    pub(super) draft_cache: Option<super::draft_cache::DraftCache>,
     /// DS41_HEAD_FREE=1: `head` names freed BF16 memory; only its C12 coding is read (logits_local in 16-row calls).
     head_freed: bool,
     pub(super) head: Tensor,           // [v1-v0, dim] BF16 (used in FP32)
@@ -963,6 +966,7 @@ impl Model {
             drop(head);
             v
         } else { head };
+        let draft_cache = (mtp.is_some() && dev.is_cuda() && world == 1 && super::draft_cache::slots() > 0).then(|| super::draft_cache::DraftCache::open(ckpt, dev));
         if use_cache {   // load-time scratch the allocator still holds goes back before the expert cache measures free memory
             extern "C" { fn rs_empty_cache(); }
             tch::Cuda::synchronize(0);
@@ -1029,7 +1033,7 @@ impl Model {
                 }
             }
         }
-        let model = Model { c, sp, ck, tables, dev, embed, embed_host, head_freed, head, norm, layers, hash, fp4, graph: std::cell::RefCell::new(HashMap::new()), graph_clock: std::cell::Cell::new(0), mtp, head8, head4,
+        let model = Model { c, sp, ck, tables, dev, embed, embed_host, draft_cache, head_freed, head, norm, layers, hash, fp4, graph: std::cell::RefCell::new(HashMap::new()), graph_clock: std::cell::Cell::new(0), mtp, head8, head4,
                 head_c6, head_ws: std::cell::RefCell::new(None),
                 last_hidden: std::cell::RefCell::new(None), draft_debug: std::cell::RefCell::new(None), draft_q: std::cell::RefCell::new(None),
                 mtp_graphs: std::cell::RefCell::new(HashMap::new()),
@@ -1189,7 +1193,7 @@ impl Model {
         };
         let f = format!("{p}.ffn");
         let (i0, il) = (sp.i0, sp.i1 - sp.i0);
-        let skip_experts = ck.dev.is_cuda() && l < c.n_layers && super::expert_cache::enabled();
+        let skip_experts = ck.dev.is_cuda() && if l < c.n_layers { super::expert_cache::enabled() } else { super::draft_cache::slots() > 0 && sp.world == 1 };
         let experts = if skip_experts {
             let empty = Tensor::empty([0], (Kind::Uint8, ck.dev));
             Experts { w1: empty.shallow_clone(), w1s: empty.shallow_clone(), w3: empty.shallow_clone(), w3s: empty.shallow_clone(),
@@ -1231,6 +1235,7 @@ impl Model {
             bias_vl: ck.has(&format!("{f}.gate.bias_vl")).then(|| ck.get(&format!("{f}.gate.bias_vl"), Kind::Float)),
             experts, shared, topk,
             layer_id: (l < c.n_layers).then_some(l),
+            stage: (l >= c.n_layers).then(|| l - c.n_layers),
         };
         let engram = (l < c.n_layers && c.engram_layers.contains(&l)).then(|| {
             let q = ck.get(&format!("{p}.engram.q_weight"), Kind::BFloat16).to_kind(Kind::Float);
@@ -5269,6 +5274,15 @@ impl Model {
                 prof("moe.experts", || super::kern::moe_mx_q_slot(&xq, &xs, &top, &wts, cache.pool_ptrs(), slot_dev, il, c.n_experts, Some(&ys)))
             };
             return ar_bf16(y);
+        }
+        if let (Some(dc), Some(stage)) = (&self.draft_cache, m.stage) {
+            // a draft stage whose experts are partly on the SSD: those without a slot add nothing (draft_cache.rs)
+            let (top, wts) = route();
+            dc.captured(&top);
+            let own = q8.is_none().then(|| super::kern::act_quant_fp8(x));
+            let (xq, xs) = match (q8, &own) { (Some((q, s)), _) | (None, Some((q, s))) => (q, s), _ => unreachable!() };
+            let ys = self.moe_shared_q(m, x, Some((xq, xs)));
+            return ar_bf16(super::kern::moe_mx_q_slot(xq, xs, &top, &wts, dc.pool_ptrs(), dc.table(stage), self.sp.i1 - self.sp.i0, dc.n_experts(), Some(&ys)));
         }
         // shared expert, this rank's intermediate slice
         let sm = &m.shared;
