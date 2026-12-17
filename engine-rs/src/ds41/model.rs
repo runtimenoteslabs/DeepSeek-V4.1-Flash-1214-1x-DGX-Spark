@@ -1880,7 +1880,7 @@ impl Model {
         let starts: Vec<i64> = seqs.iter().zip(&key).map(|(s, &n)| { assert!(s.pos + n as i64 <= s.cap, "sequence capacity {} exceeded", s.cap); s.pos }).collect();
         let hashes: Vec<Vec<Vec<i64>>> = seqs.iter_mut().zip(ids).map(|(s, r)| self.push_hashes(s, r)).collect();
         let flat: Vec<i64> = ids.iter().flatten().copied().collect();
-        if let Some(cache) = &self.expert_cache { cache.prefetch_layer0_tokens(&flat); }
+        if let Some(cache) = &self.expert_cache { cache.phase(flat.len()); cache.prefetch_layer0_tokens(&flat); }
         let e = self.embed_ids(&flat);                  // [R, dim]
         let engram_layers: Vec<usize> = self.hash.as_ref().map_or(vec![], |h| h.layer_ids.iter().copied().filter(|l| self.layers.iter().any(|x| x.id == *l)).collect());
         // the engram rows of every engram layer gathered (host) on background threads from here on, so the reads overlap
@@ -2764,7 +2764,7 @@ impl Model {
             if t.is_chain() { self.push_hashes(s, &t.ids) } else { self.hashes_tree(s, t) }
         }).collect();
         let flat: Vec<i64> = trees.iter().flat_map(|t| t.ids.iter().copied()).collect();
-        if let Some(cache) = &self.expert_cache { cache.prefetch_layer0_tokens(&flat); }
+        if let Some(cache) = &self.expert_cache { cache.phase(flat.len()); cache.prefetch_layer0_tokens(&flat); }
         let e = self.embed_ids(&flat);
         let engram_layers: Vec<usize> = self.hash.as_ref().map_or(vec![], |h| h.layer_ids.iter().copied().filter(|l| self.layers.iter().any(|x| x.id == *l)).collect());
         static EA_TREE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -3338,6 +3338,7 @@ impl Model {
     /// One chunk: tokens `ids` at positions [seq.pos, seq.pos + T). Returns the final hidden states [T, dim] BF16 of the
     /// rows in `keep` (all rows when None), and commits the chunk to `seq`.
     pub fn forward(&self, seq: &mut Seq, ids: &[i64], keep: Option<&[i64]>) -> Tensor {
+        if let Some(cache) = &self.expert_cache { cache.phase(ids.len()); }
         let _g = tch::no_grad_guard();
         let c = &self.c;
         let t = ids.len() as i64;
@@ -3424,6 +3425,7 @@ impl Model {
     /// prefill_ced of one piece. `inner`: a sub-chunk followed by more of the caller's piece (a checkpoint at its end
     /// is captured here, as the caller's chunk-end save would take it).
     fn prefill_ced_one(&self, seq: &mut Seq, ids: &[i64], last: bool, inner: bool) -> Option<Tensor> {
+        if let Some(cache) = &self.expert_cache { cache.phase(ids.len()); }
         let _g = tch::no_grad_guard();
         let c = &self.c;
         let t = ids.len() as i64;

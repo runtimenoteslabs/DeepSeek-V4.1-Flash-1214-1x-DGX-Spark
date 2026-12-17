@@ -160,9 +160,17 @@ pub fn cache_s2_on() -> bool {
 }
 
 /// Linux io_uring O_DIRECT backend (`DS41_EXPERT_IO_URING`, default 0; 1 enables io_uring for peak c1 decode).
-pub fn io_uring_on() -> bool {
-    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *E.get_or_init(|| std::env::var("DS41_EXPERT_IO_URING").map_or(false, |v| v == "1"))
+pub fn io_uring_on() -> bool { io_uring_mode() >= 1 }
+/// 0: pread worker pool; 1: io_uring for everything; 2: io_uring for decode / verify calls (up to 64 rows), the pool for
+/// prompt chunks (measured 16 Dec: io_uring replies +9%, prompts of 2K-24K tokens 4-21% slower).
+fn io_uring_mode() -> u8 {
+    static E: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *E.get_or_init(|| std::env::var("DS41_EXPERT_IO_URING").ok().and_then(|v| v.parse().ok()).filter(|v| *v <= 2).unwrap_or(0))
+}
+/// Prefetched experts in flight at once on the ring outside prompt chunks (`DS41_EXPERT_URING_PF`, default 2; they can't be cancelled).
+fn uring_prefetch_cap() -> usize {
+    static E: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *E.get_or_init(|| std::env::var("DS41_EXPERT_URING_PF").ok().and_then(|v| v.parse().ok()).unwrap_or(2).clamp(1, 32))
 }
 
 /// Online cross-layer co-activation transition prior `P(e_{L+1} | e_L)` fused with router prediction (`DS41_EXPERT_COACT`, default 0).
@@ -451,6 +459,8 @@ struct IoCoordinator {
     stride_bytes: usize,
     n_pieces: usize,
     uring: Option<UringState>,
+    /// Mode 2: prompt chunks run on the worker pool (`set_pool`); one backend holds requests at a time.
+    pool: bool,
     state: Arc<(Mutex<IoState>, Condvar, Condvar)>, // (lock, cv_work, cv_done)
     workers: Vec<std::thread::JoinHandle<()>>,
     stage_bufs: Vec<PageBuf>,
@@ -518,7 +528,7 @@ impl IoCoordinator {
             free_bufs.push_back((id, None));
         }
         let mut workers = Vec::new();
-        if uring.is_none() {
+        if uring.is_none() || io_uring_mode() == 2 {
             workers.reserve(n_workers);
             for wid in 0..n_workers {
                 let st = Arc::clone(&state);
@@ -531,11 +541,40 @@ impl IoCoordinator {
                 );
             }
         }
-        Self { file, stride_bytes, n_pieces, uring, state, workers, stage_bufs, stage_ptrs, free_bufs }
+        Self { file, stride_bytes, n_pieces, uring, pool: false, state, workers, stage_bufs, stage_ptrs, free_bufs }
     }
 
     fn backend_label(&self) -> &'static str {
-        if self.uring.is_some() { "io_uring" } else { "pread-pool" }
+        match (&self.uring, self.workers.is_empty()) { (None, _) => "pread-pool", (Some(_), true) => "io_uring", _ => "io_uring replies + pread prompts" }
+    }
+    /// The ring takes this call's requests.
+    fn ring(&self) -> bool { self.uring.is_some() && !self.pool }
+    /// Mode 2: hands the staging buffers to the other backend. The current one first finishes or drops everything it holds
+    /// (only prefetches can be pending between calls), so no buffer is ever known to both.
+    fn set_pool(&mut self, pool: bool) {
+        if self.uring.is_none() || self.workers.is_empty() || self.pool == pool { return; }
+        if pool {
+            let ur = self.uring.as_mut().unwrap();
+            for r in ur.in_flight.values_mut() { r.abandoned = true; }
+            unsafe { ds41_uring_flush(ur.ctx.0); }
+            while !self.uring.as_ref().unwrap().in_flight.is_empty() { self.poll_uring(1); }
+            let landed: Vec<usize> = self.uring.as_mut().unwrap().completed.drain().map(|(_, b)| b).collect();
+            self.free_bufs.extend(landed.into_iter().map(|b| (b, None)));
+        } else {
+            let mut g = self.state.0.lock().unwrap();
+            g.prefetch_full = false;
+            let idle: Vec<usize> = g.reqs.iter().filter(|(_, r)| r.in_flight == 0).map(|(&k, _)| k).collect();
+            for k in idle { let r = g.reqs.remove(&k).unwrap(); self.free_bufs.push_back((r.buf_id, None)); }
+            for r in g.reqs.values_mut() { r.abandoned = true; }
+            while !g.reqs.is_empty() { g = self.state.2.wait(g).unwrap(); }
+            let mut back: Vec<usize> = g.completed.drain().map(|(_, b)| b).collect();
+            back.append(&mut g.freed_abandoned);
+            g.demand_q.clear();
+            g.prefetch_q.clear();
+            self.free_bufs.extend(back.into_iter().map(|b| (b, None)));
+        }
+        self.pool = pool;
+        assert_eq!(self.free_bufs.len(), N_STAGE, "expert I/O backend switch lost a staging buffer");
     }
 
     fn poll_uring(&mut self, wait_min_cqe: i32) {
@@ -707,7 +746,7 @@ impl IoCoordinator {
     }
 
     fn free_buf_count(&mut self) -> usize {
-        if self.uring.is_some() {
+        if self.ring() {
             self.poll_uring(0);
             return self.free_bufs.len();
         }
@@ -716,7 +755,7 @@ impl IoCoordinator {
     }
 
     fn is_in_flight(&self, key: usize) -> bool {
-        if let Some(ur) = &self.uring {
+        if let Some(ur) = self.uring.as_ref().filter(|_| !self.pool) {
             return ur.in_flight.contains_key(&key);
         }
         let g = self.state.0.lock().unwrap();
@@ -724,7 +763,7 @@ impl IoCoordinator {
     }
 
     fn demand_busy(&self) -> bool {
-        if let Some(ur) = &self.uring {
+        if let Some(ur) = self.uring.as_ref().filter(|_| !self.pool) {
             return ur.in_flight.values().any(|r| r.is_demand && !r.abandoned);
         }
         let g = self.state.0.lock().unwrap();
@@ -736,10 +775,10 @@ impl IoCoordinator {
         if keys.is_empty() {
             return 0;
         }
-        if self.uring.is_some() {
+        if self.ring() {
             self.poll_uring(0);
             // Cap in-flight io_uring prefetches so un-cancelable kernel SQEs never clog demand reads!
-            let max_pf_inflight = if full_throttle { 16 } else { 2 };
+            let max_pf_inflight = if full_throttle { 16 } else { uring_prefetch_cap() };
             let mut cur_pf = self.uring.as_ref().unwrap().in_flight.values().filter(|r| !r.is_demand).count();
             let mut submitted = 0usize;
             for &k in keys {
@@ -815,7 +854,7 @@ impl IoCoordinator {
         let keep_future = |k: usize| -> bool {
             keep_future_layer.map_or(false, |(tl, ne)| k / ne == tl)
         };
-        if self.uring.is_some() {
+        if self.ring() {
             self.poll_uring(0);
             let mut ready = Vec::new();
             let mut promoted = 0usize;
@@ -980,7 +1019,7 @@ impl IoCoordinator {
         if keys.is_empty() {
             return pending;
         }
-        if self.uring.is_some() {
+        if self.ring() {
             self.poll_uring(0);
             let mut submitted = 0usize;
             for &k in keys {
@@ -1078,7 +1117,7 @@ impl IoCoordinator {
         if pending.is_empty() {
             return;
         }
-        if self.uring.is_some() {
+        if self.ring() {
             while !pending.is_empty() {
                 self.poll_uring(0);
                 let mut i = 0;
@@ -1734,6 +1773,8 @@ impl ExpertCache {
         use_hot
     }
 
+    /// Start of a forward call of `rows` tokens: picks the SSD reader for it (DS41_EXPERT_IO_URING=2).
+    pub fn phase(&self, rows: usize) { if io_uring_mode() == 2 { self.inner.lock().unwrap().io.set_pool(rows > 64); } }
     pub fn pool_ptrs(&self) -> super::kern::CachePoolPtrs {
         match &self.pool {
             PoolStorage::Raw { w1, s1, w3, s3, w2, s2 } => {
