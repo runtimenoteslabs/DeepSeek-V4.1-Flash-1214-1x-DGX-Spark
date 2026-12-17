@@ -1238,6 +1238,8 @@ impl Event {
     pub fn new() -> Event { let e = unsafe { ds41_event_new() }; assert!(!e.is_null(), "cudaEventCreate"); Event(e) }
     /// Records the current stream's work so far.
     pub fn record(&self) { assert_eq!(unsafe { ds41_event_record(self.0, rs_current_stream()) }, 0, "cudaEventRecord"); }
+    /// Whether the recorded work has run.
+    pub fn done(&self) -> bool { extern "C" { fn cudaEventQuery(e: *mut std::ffi::c_void) -> i32; } unsafe { cudaEventQuery(self.0) == 0 } }
     /// Waits (host) until the recorded work has run.
     pub fn sync(&self) { assert_eq!(unsafe { ds41_event_sync(self.0) }, 0, "cudaEventSynchronize"); }
 }

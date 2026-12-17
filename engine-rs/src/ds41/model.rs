@@ -2109,7 +2109,12 @@ impl Model {
                         let m_all = if super::expert_cache::exl3_on() {
                             // the experts already here run while the SSD delivers the others; same bytes as all at once
                             let h = prof("moe.verify_hot", || super::kern::moe_exl3_begin(&vt[0], &vt[1], &vt[2], cache.pool_ptrs(), slot_hot));
+                            let (n_early, n_late) = sv.counts();
+                            let ev = super::kern::Event::new();
+                            ev.record();
+                            let t_wait = std::time::Instant::now();
                             let late = prof("moe.excache", || cache.finish_verify_split(sv, next_pred, next2_pred));
+                            super::expert_cache::split_log(n_early, n_late, t_wait.elapsed().as_micros() as u64, ev.done());
                             prof("moe.verify_cold", || ar_bf16(super::kern::moe_exl3_end(&h, &vt[3], cache.pool_ptrs(), late, cache.slot_dev(layer.id), &vt[4])))
                         } else {
                             let y_hot = prof("moe.verify_hot", || super::kern::moe_mx_q_slot(&vt[0], &vt[1], &vt[2], &vt[3], cache.pool_ptrs(), slot_hot, il, c.n_experts, Some(&vt[4])));
@@ -2929,7 +2934,12 @@ impl Model {
                             let m_all = if super::expert_cache::exl3_on() {
                                 // the experts already here run while the SSD delivers the others; same bytes as all at once
                                 let h = prof("moe.verify_hot", || super::kern::moe_exl3_begin(&vt[0], &vt[1], &vt[2], cache.pool_ptrs(), slot_hot));
-                                let late = prof("moe.excache", || cache.finish_verify_split(sv, next_pred, next2_pred));
+                                let (n_early, n_late) = sv.counts();
+                            let ev = super::kern::Event::new();
+                            ev.record();
+                            let t_wait = std::time::Instant::now();
+                            let late = prof("moe.excache", || cache.finish_verify_split(sv, next_pred, next2_pred));
+                            super::expert_cache::split_log(n_early, n_late, t_wait.elapsed().as_micros() as u64, ev.done());
                                 prof("moe.verify_cold", || ar_bf16(super::kern::moe_exl3_end(&h, &vt[3], cache.pool_ptrs(), late, cache.slot_dev(layer.id), &vt[4])))
                             } else {
                                 let y_hot = prof("moe.verify_hot", || super::kern::moe_mx_q_slot(&vt[0], &vt[1], &vt[2], &vt[3], cache.pool_ptrs(), slot_hot, il, c.n_experts, Some(&vt[4])));

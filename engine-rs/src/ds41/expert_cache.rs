@@ -3212,6 +3212,25 @@ pub struct SplitVerify {
     t0: Instant,
 }
 
+impl SplitVerify {
+    /// (experts computed while waiting, experts waited for)
+    pub fn counts(&self) -> (usize, usize) { let late = self.remaining.len() + self.cur_pending.len() + self.ready.len(); (self.uniq.len() - late, late) }
+}
+/// DS41_EXL3_SPLIT_LOG=1: what the GPU did during the waits (a line per 2,000 split layers).
+pub fn split_log(early: usize, late: usize, wait_us: u64, gpu_done: bool) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("DS41_EXL3_SPLIT_LOG").is_ok_and(|v| v == "1")) { return; }
+    static S: Mutex<([u64; 5], [u64; 8], [u64; 8])> = Mutex::new(([0; 5], [0; 8], [0; 8]));
+    let mut s = S.lock().unwrap();
+    s.0[0] += 1; s.0[1] += early as u64; s.0[2] += late as u64; s.0[3] += wait_us; s.0[4] += gpu_done as u64;
+    s.1[late.min(7)] += 1; s.2[(wait_us / 250).min(7) as usize] += 1;
+    if s.0[0] % 2000 == 0 {
+        let n = s.0[0] as f64;
+        eprintln!("[ds41-split] {} layers: {:.1} experts computed early, {:.2} late, wait {:.0} us, GPU out of work before the last one came {:.0}%; late 1..7+: {:?}; wait per 250 us: {:?}",
+            s.0[0], s.0[1] as f64 / n, s.0[2] as f64 / n, s.0[3] as f64 / n, 100.0 * s.0[4] as f64 / n, &s.1[1..], s.2);
+    }
+}
+
 impl Drop for ExpertCache {
     fn drop(&mut self) {
         if let Ok(g) = self.inner.lock() {
