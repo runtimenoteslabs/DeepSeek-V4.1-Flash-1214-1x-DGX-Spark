@@ -34,8 +34,9 @@ fn identity(binary: &str, ckpt: &Path, hash: &Path, world: usize, seg: i64) -> S
         // and what they select is in the identity already (shard root, engram hash) or passed on as SPARK_ABLATE_*
         "DS41_WEIGHTS", "DS41_CKPT", "DS41_SHARDS", "DS41_ENGRAM_HASH", "DS41_ABLATE_", "DS41_EXPERT_", "DS41_TP", "DS41_WORLD"];
     // the clamp ablation changes the saved values: SPARK_ABLATE_* is part of the identity
+    // and so does the format of the routed experts, although the other DS41_EXPERT_* settings don't
     let mut env: Vec<(String, String)> = std::env::vars()
-        .filter(|(k, _)| (k.starts_with("DS41_") && !skip.iter().any(|s| k.starts_with(s))) || k.starts_with("SPARK_ABLATE_")).collect();
+        .filter(|(k, _)| k == "DS41_EXPERT_EXL3" || (k.starts_with("DS41_") && !skip.iter().any(|s| k.starts_with(s))) || k.starts_with("SPARK_ABLATE_")).collect();
     env.sort();
     let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()).display().to_string();
     // a rank's shard directory (<root>/rank<r>): the root, the same on every rank
