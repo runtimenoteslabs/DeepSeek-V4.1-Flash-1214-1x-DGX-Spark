@@ -585,7 +585,8 @@ pub struct Attn {
 pub struct Experts { w1: Tensor, w1s: Tensor, w3: Tensor, w3s: Tensor, w2: Tensor, w2s: Tensor, packed: Option<[Tensor; 6]> }
 /// Shared expert: w1 and w3 stacked (one GEMV over the same input) and views of them.
 pub struct Mlp { w13: Fp8W, w1: Fp8W, w3: Fp8W, w2: Fp8W }
-pub struct Moe { pub(super) gate: Tensor, bias: Tensor, bias_vl: Option<Tensor>, experts: Experts, shared: Mlp, topk: i64, layer_id: Option<usize>, /// DSpark stage
+pub struct Moe { pub(super) gate: Tensor, bias: Tensor, bias_vl: Option<Tensor>, /// DS41_BOS_GUARD: the checkpoint's own bias, for the start-of-text row
+    bias_bos: Option<Tensor>, experts: Experts, shared: Mlp, topk: i64, layer_id: Option<usize>, /// DSpark stage
     stage: Option<usize> }
 /// wkv: this rank's 32-row blocks of the output rows (decode: each rank reads its share), a view of `full` (the whole
 /// matrix, kept for the sequence-parallel prefill: each rank projects its own rows over every output, no collective).
@@ -664,6 +665,31 @@ thread_local! {
     /// their MoE gates take `bias_vl` and the engram leaves them unchanged (official `token_types >= 0`).
     static VL: std::cell::RefCell<Option<Tensor>> = const { std::cell::RefCell::new(None) };
 }
+/// DS41_BOS_GUARD=1 (DeepSeek-V4.1-Flash-1214 only, default 0): keeps every token except the start-of-text token away from 22
+/// routed experts that serve that token alone. Their outputs are ~100 times larger than normal; other tokens sent to them,
+/// mostly in very short prompts, break the answer ("Hello! How can\n can I help you today?"). The list and the finding are from
+/// sgl-project/sglang pull request 58929 (yudian0504). 2 = also log how often the start-of-text row took its own route.
+fn bos_guard() -> i32 { static E: std::sync::OnceLock<i32> = std::sync::OnceLock::new(); *E.get_or_init(|| std::env::var("DS41_BOS_GUARD").ok().and_then(|v| v.parse().ok()).unwrap_or(0)) }
+const BOS_EXPERTS: [(usize, &[i64]); 19] = [(15, &[355]), (16, &[3]), (18, &[147]), (20, &[180]), (21, &[320]), (22, &[121]), (23, &[268]), (24, &[339]),
+    (25, &[244]), (26, &[170]), (27, &[223]), (28, &[7]), (29, &[18, 243]), (30, &[50]), (31, &[370]), (33, &[332]), (34, &[344]), (35, &[282, 316, 364]), (37, &[290])];
+fn bos_masked(l: usize, bias: Tensor) -> (Tensor, Option<Tensor>) {
+    match BOS_EXPERTS.iter().find(|x| x.0 == l) {
+        Some((_, es)) if bos_guard() > 0 => {
+            let m = bias.copy();
+            for &e in *es { let _ = m.narrow(0, e, 1).fill_(-10000.0); }
+            (m, Some(bias))
+        }
+        _ => (bias, None),
+    }
+}
+thread_local! {
+    /// Rows of the prompt pass now running when its row 0 is position 0 (the start-of-text token), else 0; and how many
+    /// routings gave that row the checkpoint's own bias.
+    static BOS0: std::cell::Cell<(i64, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+struct BosRow;
+impl Drop for BosRow { fn drop(&mut self) { let (t, n) = BOS0.replace((0, 0)); if t > 0 && bos_guard() > 1 { eprintln!("[ds41-bos] pass of {t} rows from position 0: start-of-text row kept its own route {n} times"); } } }
+fn bos_set(start: i64, t: i64) -> BosRow { BOS0.set((if start == 0 && bos_guard() > 0 { t } else { 0 }, 0)); BosRow }
 /// Sets the image-row mask for the layers about to run; cleared when the guard drops.
 struct VlGuard;
 impl Drop for VlGuard { fn drop(&mut self) { VL.with(|v| *v.borrow_mut() = None); } }
@@ -1229,10 +1255,11 @@ impl Model {
             w13,
             w2: Self::fp8_cols(ck, &format!("{f}.shared_experts.w2"), i0, il),
         };
+        let (bias, bias_bos) = bos_masked(l, ck.get(&format!("{f}.gate.bias"), Kind::Float));
         let moe = Moe {
             gate: ck.get(&format!("{f}.gate.weight"), Kind::BFloat16),
-            bias: ck.get(&format!("{f}.gate.bias"), Kind::Float),
-            bias_vl: ck.has(&format!("{f}.gate.bias_vl")).then(|| ck.get(&format!("{f}.gate.bias_vl"), Kind::Float)),
+            bias, bias_bos,
+            bias_vl: ck.has(&format!("{f}.gate.bias_vl")).then(|| bos_masked(l, ck.get(&format!("{f}.gate.bias_vl"), Kind::Float)).0),
             experts, shared, topk,
             layer_id: (l < c.n_layers).then_some(l),
             stage: (l >= c.n_layers).then(|| l - c.n_layers),
@@ -3386,6 +3413,7 @@ impl Model {
         let has_img = ids.iter().any(|&x| crate::mm_canvas::is_salted(x));
         let mut h = self.embed_vis(&ids_t, seq.vis.take(), has_img).unsqueeze(1).repeat([1, c.hc, 1]);    // [T, hc, dim]
         let _vl = vl_set(self.image_rows(seq, start, start + t));
+        let _bos = bos_set(start, t);
         let mut pre_mix = Tensor::zeros([t, c.hc], (Kind::Float, dev));
         let _ = pre_mix.narrow(1, 0, 1).fill_(1.0);
         let mut shared = Shared::default();
@@ -3497,6 +3525,7 @@ impl Model {
         let has_img = ids.iter().any(|&x| crate::mm_canvas::is_salted(x));
         let sp_ids = (self.sp_eligible(t, enc) && two && !has_img && Self::sp_embed_rs_on()).then_some(&ids_t);
         let vl = vl_set(self.image_rows(seq, start, start + t));
+        let bos = bos_set(start, t);
         let mut h = if sp_ids.is_some() { Tensor::new() } else { self.embed_vis(&ids_t, seq.vis.take(), has_img).unsqueeze(1).repeat([1, c.hc, 1]) };
         let mut pre_mix = Tensor::zeros([t, c.hc], (Kind::Float, dev));
         let _ = pre_mix.narrow(1, 0, 1).fill_(1.0);
@@ -3517,6 +3546,7 @@ impl Model {
                 self.layer_forward(layer, &mut h, &mut pre_mix, seq, &pos, start, &mut sh, &hashes, &mut hid);
             }
         }
+        drop(bos);
         self.ced_finish(seq, &h, &pre_mix, z, start, t, last, inner, vl, sh, None)
     }
 
@@ -3687,6 +3717,7 @@ impl Model {
         let mut sh = Shared { win_lo: lo, skip_compress: true, ..Default::default() };
         let mut hid = Vec::new();
         let _vl = vl_set(self.image_rows(seq, r0, end));
+        let _bos = bos_set(r0, end - r0);
         for layer in self.layers.iter().filter(|l| l.id >= enc) {
             self.layer_forward(layer, &mut hr, &mut pr, seq, &rpos, r0, &mut sh, &[], &mut hid);
         }
@@ -5126,15 +5157,25 @@ impl Model {
                 let parts: Vec<Tensor> = (0..t).step_by(ch as usize).map(|r| super::kern::bf16_gemv(&x.narrow(0, r, ch.min(t - r)), &m.gate)).collect();
                 if parts.len() == 1 { parts.into_iter().next().unwrap() } else { Tensor::cat(&parts, 0) }
             } else if let Some(y) = super::kern::bf16_gemm_f32(x, &m.gate) { y } else { x.to_kind(Kind::Float).matmul(&m.gate.to_kind(Kind::Float).tr()) };
-            let pick = |bias: &Tensor| {
-                if ops_fused() { return super::kern::route(&logits, bias, m.topk, c.route_scale); }
+            let pick_of = |logits: &Tensor, bias: &Tensor| {
+                if ops_fused() { return super::kern::route(logits, bias, m.topk, c.route_scale); }
                 let scores = logits.softplus().sqrt();
                 let (_, top) = (&scores + bias.unsqueeze(0)).topk(m.topk, -1, true, true);
                 let mut wts = scores.gather(1, &top, false);
                 if m.topk > 1 { wts = &wts / (wts.sum_dim_intlist([-1].as_slice(), true, Kind::Float) + 1e-20); }
                 (top, wts * c.route_scale)
             };
+            let pick = |bias: &Tensor| pick_of(&logits, bias);
             let (top, wts) = pick(&m.bias);
+            if let Some(own) = &m.bias_bos {
+                let (rows, n) = BOS0.get();
+                if rows == t {
+                    let (t0, w0) = pick_of(&logits.narrow(0, 0, 1).contiguous(), own);
+                    top.narrow(0, 0, 1).copy_(&t0);
+                    wts.narrow(0, 0, 1).copy_(&w0);
+                    BOS0.set((rows, n + 1));
+                }
+            }
             // image rows: routed with the VL bias (each row's routing is its own, so routing all rows twice and taking
             // the image rows from the second is the per-row choice)
             match (vl_rows(0, t, true), &m.bias_vl) {
