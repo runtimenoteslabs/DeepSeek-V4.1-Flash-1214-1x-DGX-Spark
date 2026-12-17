@@ -979,7 +979,7 @@ impl Model {
         let mut keep = vec![pre0.shallow_clone()];
         let single_ok = mtp_single_graph_on() && attn_fused() && bsz <= 16
             && (c.window + c.dspark_block + 63) / 64 <= 10
-            && !mt.layers.is_empty() && mt.layers[0].attn.sink.size()[0] <= 32;
+            && !mt.layers.is_empty() && mt.layers[0].attn.sink.size()[0] <= 64;   // (64: all heads on one box, ds41-onebox-attn-test)
         if single_ok {
             let slot = super::kern::mtp_mid_desc_bytes();
             let n_mtp = mt.layers.len();
@@ -1099,7 +1099,7 @@ impl Model {
         let (bsz, blk) = (seqs.len(), c.dspark_block as usize);
         let blk2 = 2 * blk;
         if bsz == 0 || bsz > 3 || !graph_on() || !draft_graph_on() || !mtp_single_graph_on() || !attn_fused()
-            || (c.window + blk2 as i64 + 63) / 64 > 10 || mt.layers.is_empty() || mt.layers[0].attn.sink.size()[0] > 32
+            || (c.window + blk2 as i64 + 63) / 64 > 10 || mt.layers.is_empty() || mt.layers[0].attn.sink.size()[0] > 64
         {
             return (vec![Vec::new(); bsz], vec![Vec::new(); bsz]);
         }
