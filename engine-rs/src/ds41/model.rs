@@ -2106,9 +2106,16 @@ impl Model {
                     if let Some((slot_hot, sv)) = prof("moe.excache", || cache.begin_verify_split(layer.id, idx_slice, Some(wts_slice), cg.total_rows, next_pred, next2_pred)) {
                         let vt = &cg.vsplit_t[i];
                         let il = self.sp.i1 - self.sp.i0;
-                        let y_hot = prof("moe.verify_hot", || super::kern::moe_mx_q_slot(&vt[0], &vt[1], &vt[2], &vt[3], cache.pool_ptrs(), slot_hot, il, c.n_experts, Some(&vt[4])));
-                        let slot_cold = prof("moe.excache", || cache.finish_verify_split(sv, next_pred, next2_pred));
-                        let m_all = prof("moe.verify_cold", || moe_slot_ar(&self.sp.world, &vt[0], &vt[1], &vt[2], &vt[3], cache.pool_ptrs(), slot_cold, il, c.n_experts, Some(&y_hot)));
+                        let m_all = if super::expert_cache::exl3_on() {
+                            // the experts already here run while the SSD delivers the others; same bytes as all at once
+                            let h = prof("moe.verify_hot", || super::kern::moe_exl3_begin(&vt[0], &vt[1], &vt[2], cache.pool_ptrs(), slot_hot));
+                            let late = prof("moe.excache", || cache.finish_verify_split(sv, next_pred, next2_pred));
+                            prof("moe.verify_cold", || ar_bf16(super::kern::moe_exl3_end(&h, &vt[3], cache.pool_ptrs(), late, cache.slot_dev(layer.id), &vt[4])))
+                        } else {
+                            let y_hot = prof("moe.verify_hot", || super::kern::moe_mx_q_slot(&vt[0], &vt[1], &vt[2], &vt[3], cache.pool_ptrs(), slot_hot, il, c.n_experts, Some(&vt[4])));
+                            let slot_cold = prof("moe.excache", || cache.finish_verify_split(sv, next_pred, next2_pred));
+                            prof("moe.verify_cold", || moe_slot_ar(&self.sp.world, &vt[0], &vt[1], &vt[2], &vt[3], cache.pool_ptrs(), slot_cold, il, c.n_experts, Some(&y_hot)))
+                        };
                         if let Some((fp, hp_buf)) = &cg.vsplit_pre[i] {
                             let (h3_new, h3_pre_new) = Self::hc_post_pre(&m_all, &vt[5], &vt[6], &vt[7], fp);
                             let _ = vt[8].shallow_clone().copy_(&h3_new);
@@ -2919,11 +2926,24 @@ impl Model {
                         if let Some((slot_hot, sv)) = prof("moe.excache", || cache.begin_verify_split(layer.id, idx_slice, Some(wts_slice), cg.total_rows, next_pred, next2_pred)) {
                             let vt = &cg.vsplit_t[i];
                             let il = self.sp.i1 - self.sp.i0;
-                            let y_hot = prof("moe.verify_hot", || super::kern::moe_mx_q_slot(&vt[0], &vt[1], &vt[2], &vt[3], cache.pool_ptrs(), slot_hot, il, c.n_experts, Some(&vt[4])));
-                            let slot_cold = prof("moe.excache", || cache.finish_verify_split(sv, next_pred, next2_pred));
-                            let m_all = prof("moe.verify_cold", || moe_slot_ar(&self.sp.world, &vt[0], &vt[1], &vt[2], &vt[3], cache.pool_ptrs(), slot_cold, il, c.n_experts, Some(&y_hot)));
-                            let h3_new = Self::hc_post(&m_all, &vt[5], &vt[6], &vt[7]);
-                            let _ = vt[8].shallow_clone().copy_(&h3_new);
+                            let m_all = if super::expert_cache::exl3_on() {
+                                // the experts already here run while the SSD delivers the others; same bytes as all at once
+                                let h = prof("moe.verify_hot", || super::kern::moe_exl3_begin(&vt[0], &vt[1], &vt[2], cache.pool_ptrs(), slot_hot));
+                                let late = prof("moe.excache", || cache.finish_verify_split(sv, next_pred, next2_pred));
+                                prof("moe.verify_cold", || ar_bf16(super::kern::moe_exl3_end(&h, &vt[3], cache.pool_ptrs(), late, cache.slot_dev(layer.id), &vt[4])))
+                            } else {
+                                let y_hot = prof("moe.verify_hot", || super::kern::moe_mx_q_slot(&vt[0], &vt[1], &vt[2], &vt[3], cache.pool_ptrs(), slot_hot, il, c.n_experts, Some(&vt[4])));
+                                let slot_cold = prof("moe.excache", || cache.finish_verify_split(sv, next_pred, next2_pred));
+                                prof("moe.verify_cold", || moe_slot_ar(&self.sp.world, &vt[0], &vt[1], &vt[2], &vt[3], cache.pool_ptrs(), slot_cold, il, c.n_experts, Some(&y_hot)))
+                            };
+                            if let Some((fp, hp_buf)) = &cg.vsplit_pre[i] {   // (the tail graph s3b fuses the next layer's input)
+                                let (h3_new, h3_pre_new) = Self::hc_post_pre(&m_all, &vt[5], &vt[6], &vt[7], fp);
+                                let _ = vt[8].shallow_clone().copy_(&h3_new);
+                                let _ = hp_buf.shallow_clone().copy_(&h3_pre_new);
+                            } else {
+                                let h3_new = Self::hc_post(&m_all, &vt[5], &vt[6], &vt[7]);
+                                let _ = vt[8].shallow_clone().copy_(&h3_new);
+                            }
                         } else {
                             prof("graph.s3b", || cg.s3b[i].replay());
                         }

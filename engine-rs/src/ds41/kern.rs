@@ -43,6 +43,13 @@ extern "C" {
                       w1: *const std::ffi::c_void, s1: *const std::ffi::c_void, w3: *const std::ffi::c_void, s3: *const std::ffi::c_void,
                       w2: *const std::ffi::c_void, s2: *const std::ffi::c_void, slot_of_e: *const i32, add: *const f32, y: *mut f32,
                       ws: *mut std::ffi::c_void, st: *mut std::ffi::c_void) -> i32;
+    fn ds41_exl3_split_ws_bytes(r: i32) -> usize;
+    #[allow(clippy::too_many_arguments)]
+    fn ds41_exl3_begin(xq: *const std::ffi::c_void, xs: *const std::ffi::c_void, r: i32, idx: *const i64, w1: *const std::ffi::c_void, s1: *const std::ffi::c_void, w3: *const std::ffi::c_void, s3: *const std::ffi::c_void, w2: *const std::ffi::c_void, s2: *const std::ffi::c_void, slots: *const i32,
+                       ws: *mut std::ffi::c_void, st: *mut std::ffi::c_void) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn ds41_exl3_end(r: i32, idx: *const i64, rw: *const f32, w1: *const std::ffi::c_void, s1: *const std::ffi::c_void, w3: *const std::ffi::c_void, s3: *const std::ffi::c_void, w2: *const std::ffi::c_void, s2: *const std::ffi::c_void, late: *const i32, all: *const i32,
+                     add: *const f32, y: *mut f32, ws: *mut std::ffi::c_void, st: *mut std::ffi::c_void) -> i32;
     fn rs_lt_rows_find(w: *const f32, full: i32, n: i32, k: i32, verbose: i32) -> i32;
     fn rs_lt_rows_mm(x: *const f32, w: *const f32, y: *mut f32, full: i32, m: i32, n: i32, k: i32) -> i32;
     fn rs_lt_bf16_f32_warm(n: i32, k: i32) -> i32;
@@ -2012,6 +2019,28 @@ fn moe_exl3_slot(xq: &Tensor, xs: &Tensor, idx: &Tensor, rw: &Tensor, p: [*const
                        ws.data_ptr(), rs_current_stream())
     };
     assert_eq!(rc, 0, "ds41_exl3_slot");
+    y
+}
+/// A layer's 2-bit experts in two passes: `moe_exl3_begin` computes those already in the pool (`slots`, -1: not there),
+/// `moe_exl3_end` the late ones and the sum over all in slot order. Byte for byte `moe_exl3_slot` (exl3/split_test.cu).
+pub struct Exl3Split { r: i32, idx: Tensor, ws: Tensor }
+pub fn moe_exl3_begin(xq: &Tensor, xs: &Tensor, idx: &Tensor, pool: CachePoolPtrs, slots: &Tensor) -> Exl3Split {
+    let CachePoolPtrs::Exl3(p) = pool else { panic!("moe_exl3_begin: 2-bit pool expected") };
+    let r = xq.size()[0] as i32;
+    assert!(r <= 64 && idx.size()[1] == 6 && xq.size()[1] == 5120, "EXL3 split: up to 64 rows, top-6");
+    let (xq, xs, idx) = (xq.contiguous(), xs.contiguous(), idx.to_kind(Kind::Int64).contiguous());
+    let ws = Tensor::empty([unsafe { ds41_exl3_split_ws_bytes(r) } as i64], (Kind::Uint8, xq.device()));
+    let rc = unsafe { ds41_exl3_begin(xq.data_ptr(), xs.data_ptr(), r, idx.data_ptr() as *const i64, p[0], p[1], p[2], p[3], p[4], p[5], slots.data_ptr() as *const i32, ws.data_ptr(), rs_current_stream()) };
+    assert_eq!(rc, 0, "ds41_exl3_begin");
+    Exl3Split { r, idx, ws }
+}
+pub fn moe_exl3_end(s: &Exl3Split, rw: &Tensor, pool: CachePoolPtrs, late: &Tensor, all: &Tensor, add: &Tensor) -> Tensor {
+    let CachePoolPtrs::Exl3(p) = pool else { panic!("moe_exl3_end: 2-bit pool expected") };
+    let (rw, add) = (rw.to_kind(Kind::Float).contiguous(), add.to_kind(Kind::Float).contiguous());
+    let y = Tensor::empty([s.r as i64, 5120], (Kind::Float, rw.device()));
+    let rc = unsafe { ds41_exl3_end(s.r, s.idx.data_ptr() as *const i64, rw.data_ptr() as *const f32, p[0], p[1], p[2], p[3], p[4], p[5], late.data_ptr() as *const i32,
+                                    all.data_ptr() as *const i32, add.data_ptr() as *const f32, y.data_ptr() as *mut f32, s.ws.data_ptr(), rs_current_stream()) };
+    assert_eq!(rc, 0, "ds41_exl3_end");
     y
 }
 /// `moe_mx_q` reading experts from a global GPU expert cache pool indexed by `slot_of_e [E]` Int32 (Raw or S2 scales).

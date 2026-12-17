@@ -229,7 +229,8 @@ fn probation_slots() -> usize {
 /// Split-MoE during multi-row speculative verify (`DS41_EXPERT_SPLIT_VERIFY`, default 1; 0 keeps pure graph s3b).
 pub fn split_verify_on() -> bool {
     static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *E.get_or_init(|| !exl3_on() && std::env::var("DS41_EXPERT_SPLIT_VERIFY").map_or(true, |v| v != "0"))
+    // 2-bit experts: DS41_EXL3_SPLIT=1, whose two passes give the same bytes as one (kern::moe_exl3_begin)
+    *E.get_or_init(|| if exl3_on() { std::env::var("DS41_EXL3_SPLIT").is_ok_and(|v| v == "1") } else { std::env::var("DS41_EXPERT_SPLIT_VERIFY").map_or(true, |v| v != "0") })
 }
 
 /// Minimum verify row count to activate Split-MoE overlap (`DS41_EXPERT_SPLIT_MIN_ROWS`, default 1).
@@ -2859,7 +2860,7 @@ impl ExpertCache {
         next_pred: Option<(usize, &[i64], Option<&[f32]>, i64)>,
         next2_pred: Option<(usize, &[i64], Option<&[f32]>, i64)>,
     ) -> Option<(&Tensor, SplitVerify)> {
-        if !split_verify_on() || rows < split_min_rows() {
+        if !split_verify_on() || rows < split_min_rows() || (exl3_on() && rows > 64) {
             let _ = self.ensure_layer(layer, active_experts, active_wts, next_pred, next2_pred);
             return None;
         }
@@ -3051,6 +3052,17 @@ impl ExpertCache {
         let take = remaining.len().min(BATCH);
         let batch: Vec<usize> = remaining.drain(..take).collect();
         let cur_pending = g.io.submit_demand_batch(&batch, &mut ready);
+        if pf_early_on() && remaining.is_empty() {   // as in ensure_layer
+            if let Some((nl, pred, wts, rows)) = next_pred {
+                if prefetch_s1_on() && nl < self.meta.n_layers && !pred.is_empty() && rows <= 64 {
+                    let keys = self.select_prefetch_keys_locked(&g, nl, pred, wts, rows, None, 0.0, Some((layer, &uniq)));
+                    if !keys.is_empty() {
+                        let n = g.io.enqueue_prefetch(&keys, false);
+                        g.stats.prefetch_issued += n as u64;
+                    }
+                }
+            }
+        }
         Some((
             &self.slot_devs_aux[0],
             SplitVerify { layer, uniq, hit_cnt, remaining, cur_pending, ready, clock, pin, t0 },
