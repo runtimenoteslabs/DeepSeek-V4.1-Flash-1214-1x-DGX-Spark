@@ -11,6 +11,10 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use tch::{Device, Kind};
 
+/// DS41_SHARD_EXPERTS=0: the main layers' routed experts are left out (they come from experts_exl3.bin, `ds41-exl3-store`):
+/// ~10 GB of shards instead of ~290, and no experts_mx.bin. Only the 2-bit experts can be served from such a shard.
+pub fn without_experts() -> bool { std::env::var("DS41_SHARD_EXPERTS").is_ok_and(|v| v == "0") }
+
 pub fn shard(ckpt: &Path, out: &Path, rank: usize, world: usize) {
     let _g = tch::no_grad_guard();
     let c = Cfg::load(ckpt);

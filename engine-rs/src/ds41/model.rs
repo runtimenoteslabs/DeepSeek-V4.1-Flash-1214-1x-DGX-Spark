@@ -1193,7 +1193,7 @@ impl Model {
         };
         let f = format!("{p}.ffn");
         let (i0, il) = (sp.i0, sp.i1 - sp.i0);
-        let skip_experts = ck.dev.is_cuda() && if l < c.n_layers { super::expert_cache::enabled() } else { super::draft_cache::slots() > 0 && sp.world == 1 };
+        let skip_experts = (l < c.n_layers && super::shard::without_experts()) || ck.dev.is_cuda() && if l < c.n_layers { super::expert_cache::enabled() } else { super::draft_cache::slots() > 0 && sp.world == 1 };
         let experts = if skip_experts {
             let empty = Tensor::empty([0], (Kind::Uint8, ck.dev));
             Experts { w1: empty.shallow_clone(), w1s: empty.shallow_clone(), w3: empty.shallow_clone(), w3s: empty.shallow_clone(),
