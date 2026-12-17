@@ -59,7 +59,7 @@ The API has no password, so it only listens on this machine.
 | `CONTEXT` | 32768 | Longest conversation in tokens; 139264 costs less than half a GiB |
 | `USERS` | 1 | Requests at once, up to 4; more than one keeps 5 GiB more memory free |
 | `DS41_PCACHE` | 0 | 1 keeps prompts that were read on the SSD; a repeated 24,000-token document starts in 1 to 2 seconds instead of 20 |
-| `DS41_BOS_GUARD` | 0 | 1 fixes very short prompts. DeepSeek's model answers about a quarter of them with broken text at temperature 0, also with the original weights. The cause and the fix are from [yudian0504's pull request for SGLang](https://github.com/sgl-project/sglang/pull/58929) |
+| `DS41_BOS_GUARD` | 1 | Fixes very short prompts. On 914 tasks it changes nothing (84.8% with it, 84.7% without). DeepSeek's model answers about a quarter of them with broken text at temperature 0, also with the original weights. The cause and the fix are from [yudian0504's pull request for SGLang](https://github.com/sgl-project/sglang/pull/58929) |
 | `GUARD_MIB` | 6144 | The engine is stopped when less memory than this is free |
 | `MODELS` | `one-box/models` | Where the weights go |
 
