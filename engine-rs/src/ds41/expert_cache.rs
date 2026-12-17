@@ -226,6 +226,11 @@ fn probation_slots() -> usize {
     })
 }
 
+/// DS41_EXPERT_DIRECT=1 (2-bit experts): SSD reads land in the pool itself, no copy from staging buffers.
+fn direct_slots_on() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| std::env::var("DS41_EXPERT_DIRECT").is_ok_and(|v| v == "1"))
+}
 /// Split-MoE during multi-row speculative verify (`DS41_EXPERT_SPLIT_VERIFY`, default 1; 0 keeps pure graph s3b).
 pub fn split_verify_on() -> bool {
     static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -475,7 +480,8 @@ struct IoCoordinator {
 }
 
 impl IoCoordinator {
-    fn new(path: &Path, stride_bytes: usize, n_workers: usize) -> Self {
+    /// `slots`: where the staging buffers live in the pool (direct slots), else they are allocated here.
+    fn new(path: &Path, stride_bytes: usize, n_workers: usize, slots: Option<Vec<usize>>) -> Self {
         assert_eq!(stride_bytes % ALIGN, 0, "experts_mx.bin stride must be 4 KiB aligned");
         let file = Arc::new(
             OpenOptions::new()
@@ -522,7 +528,12 @@ impl IoCoordinator {
         let mut stage_bufs = Vec::with_capacity(N_STAGE);
         let mut stage_ptrs = Vec::with_capacity(N_STAGE);
         let mut free_bufs = VecDeque::with_capacity(N_STAGE);
-        for id in 0..N_STAGE {
+        if let Some(p) = &slots {
+            assert_eq!(p.len(), N_STAGE);
+            stage_ptrs = p.clone();
+            free_bufs.extend((0..N_STAGE).map(|id| (id, None)));
+        }
+        for id in 0..if slots.is_some() { 0 } else { N_STAGE } {
             let mut pb = PageBuf::new(stride_bytes);
             // Touch pages once on startup so THP faults do not happen on hot O_DIRECT path
             for off in (0..stride_bytes).step_by(2 << 20) {
@@ -1413,9 +1424,15 @@ struct CacheInner {
     /// Online cross-layer co-activation transition table `P(e_{L+1} | e_L)`
     coact: CoactTable,
     stats: ExpertCacheStats,
+    /// Direct slots: where each slot and each staging buffer is in the pinned block (empty otherwise).
+    phys_of_slot: Vec<i32>,
+    phys_of_buf: Vec<i32>,
 }
 
 pub struct ExpertCache {
+    /// DS41_EXPERT_DIRECT=1: address of the pinned block of whole experts the SSD reads go into. A landed buffer becomes
+    /// the expert's slot and the evicted expert's memory the buffer, so nothing is copied.
+    direct: Option<usize>,
     pub meta: ExpertsMxMeta,
     pub slots: usize,
     pub main_slots: usize,
@@ -1478,7 +1495,16 @@ impl ExpertCache {
             unsafe { ds41_exl3_sizes(&mut bw, &mut bs) };
             assert!(world == 1 && meta.bw == bw && meta.bs == bs && meta.expert_bytes == 3 * (bw + bs), "experts_exl3.json does not match the EXL3 kernels");
         }
-        let io = IoCoordinator::new(&bin_path, meta.stride_bytes, io_threads());
+        let direct = (meta.is_exl3 && direct_slots_on()).then(|| {
+            assert!(exl3_gain().is_none(), "DS41_EXPERT_DIRECT: experts are used as they are on the SSD, DS41_EXL3_GAIN does not apply");
+            extern "C" { fn cudaHostAlloc(p: *mut *mut std::ffi::c_void, n: usize, flags: u32) -> i32; fn ds41_exl3_layout(stride: usize); }
+            let (mut p, n) = (std::ptr::null_mut(), (slots + N_STAGE) * meta.stride_bytes);
+            // mapped (2) | write-combined (4): the GPU reads it as fast as device memory (exl3/direct_test.cu); plain pinned memory is 7% slower
+            assert_eq!(unsafe { cudaHostAlloc(&mut p, n, 2 | 4) }, 0, "cudaHostAlloc {n} B for the expert pool");
+            unsafe { ds41_exl3_layout(meta.stride_bytes) };
+            p as usize
+        });
+        let io = IoCoordinator::new(&bin_path, meta.stride_bytes, io_threads(), direct.map(|b| (slots..slots + N_STAGE).map(|s| b + s * meta.stride_bytes).collect()));
         let pool_gib = (slots * meta.expert_bytes) as f64 / (1u64 << 30) as f64;
         eprintln!(
             "[ds41-excache] rank{rank}/{world}: allocating {slots}/{total_experts} slots ({:.1}% of routed experts, {:.2} GiB, {:.2} MiB/expert, fmt={}, io={}, prefetch={}, coact={}, l2={}, l0={}, scan_resist={})",
@@ -1494,7 +1520,7 @@ impl ExpertCache {
             if scan_resist_on() { "on" } else { "off" },
         );
 
-        let s64 = slots as i64;
+        let s64 = if direct.is_some() { 1 } else { slots as i64 };   // (direct slots: the pool is the pinned block)
         let opts = (Kind::Uint8, dev);
         let pool = if meta.is_s2 {
             let raw_bytes = std::fs::read(dir.join("experts_mx_s2_raw.bin")).expect("read experts_mx_s2_raw.bin");
@@ -1609,6 +1635,8 @@ impl ExpertCache {
                 prefetch_dropped: 0,
                 io_wait_us: 0,
             },
+            phys_of_slot: if direct.is_some() { (0..slots as i32).collect() } else { Vec::new() },
+            phys_of_buf: if direct.is_some() { (slots as i32..(slots + N_STAGE) as i32).collect() } else { Vec::new() },
         };
 
         let main_slots = if scan_resist_on() {
@@ -1618,6 +1646,7 @@ impl ExpertCache {
         };
         let hot_path = Some(dir.join("hot_experts.bin"));
         let cache = Self {
+            direct,
             meta,
             slots,
             main_slots,
@@ -1782,6 +1811,10 @@ impl ExpertCache {
     /// Start of a forward call of `rows` tokens: picks the SSD reader for it (DS41_EXPERT_IO_URING=2).
     pub fn phase(&self, rows: usize) { if io_uring_mode() == 2 { self.inner.lock().unwrap().io.set_pool(rows > 64); } }
     pub fn pool_ptrs(&self) -> super::kern::CachePoolPtrs {
+        if let Some(b) = self.direct {
+            let u = self.meta.bw + self.meta.bs;
+            return super::kern::CachePoolPtrs::Exl3([0, self.meta.bw, u, u + self.meta.bw, 2 * u, 2 * u + self.meta.bw].map(|o| (b + o) as *const std::ffi::c_void));
+        }
         match &self.pool {
             PoolStorage::Raw { w1, s1, w3, s3, w2, s2 } => {
                 let p = [w1.data_ptr() as *const std::ffi::c_void, s1.data_ptr(), w3.data_ptr(), s3.data_ptr(), w2.data_ptr(), s2.data_ptr()];
@@ -1801,6 +1834,16 @@ impl ExpertCache {
 
     fn scatter_batch_locked(&self, g: &mut CacheInner, copies: &[(usize, i32)]) {
         if copies.is_empty() {
+            return;
+        }
+        if let Some(base) = self.direct {
+            // (the caller releases the buffers with an event recorded after this: the evicted experts' memory is written
+            // again only when the GPU work queued so far has run)
+            for &(buf, slot) in copies {
+                let g = &mut *g;
+                std::mem::swap(&mut g.phys_of_slot[slot as usize], &mut g.phys_of_buf[buf]);
+                g.io.stage_ptrs[buf] = base + g.phys_of_buf[buf] as usize * self.meta.stride_bytes;
+            }
             return;
         }
         let di = g.desc_cur;
@@ -1841,10 +1884,16 @@ impl ExpertCache {
         g.desc_events[di] = Some(ev);
     }
 
+    /// A layer's slots as the GPU addresses them (direct slots: their place in the pinned block).
+    fn placed<'a>(&self, phys: &[i32], slots: &'a [i32]) -> std::borrow::Cow<'a, [i32]> {
+        if self.direct.is_none() { return slots.into(); }
+        slots.iter().map(|&s| if s < 0 { s } else { phys[s as usize] }).collect::<Vec<_>>().into()
+    }
     fn upload_layer_slots_locked(&self, g: &mut CacheInner, layer: usize) {
         let bytes = self.meta.n_experts * 4;
         let dst = &mut g.slot_hosts[layer].bytes()[..bytes];
-        let src = unsafe { std::slice::from_raw_parts(g.slot_shadow[layer].as_ptr() as *const u8, bytes) };
+        let placed = self.placed(&g.phys_of_slot, &g.slot_shadow[layer]);
+        let src = unsafe { std::slice::from_raw_parts(placed.as_ptr() as *const u8, bytes) };
         dst.copy_from_slice(src);
         super::kern::h2d(self.slot_devs[layer].data_ptr(), dst);
     }
@@ -2259,7 +2308,8 @@ impl ExpertCache {
     fn upload_aux_slots_locked(&self, g: &mut CacheInner, idx: usize, slots: &[i32]) {
         let bytes = self.meta.n_experts * 4;
         let dst = &mut g.slot_hosts_aux[idx].bytes()[..bytes];
-        let src = unsafe { std::slice::from_raw_parts(slots.as_ptr() as *const u8, bytes) };
+        let placed = self.placed(&g.phys_of_slot, slots);
+        let src = unsafe { std::slice::from_raw_parts(placed.as_ptr() as *const u8, bytes) };
         dst.copy_from_slice(src);
         super::kern::h2d(self.slot_devs_aux[idx].data_ptr(), dst);
     }

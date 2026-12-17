@@ -26,6 +26,8 @@ using C = moex::Ds41Moe;
 constexpr int SLICES = 4;
 // one expert matrix in the pool: BW trellis bytes in w*, and suh (inputs) followed by svh (outputs), fp16, in s*
 constexpr size_t BW = (size_t) C::H * C::I / 4, SUH_H = C::H * 2, SUH_I = C::I * 2, BS = SUH_H + SUH_I;
+// bytes from one slot to the next: separate arrays per part (BW, BS), or whole experts one after the other (ds41_exl3_layout)
+size_t g_tw = BW, g_ts = BS;
 constexpr size_t al(size_t n) { return (n + 255) / 256 * 256; }
 
 // MXFP8 (E4M3 + UE8M0 per 32, act_quant_fp8) -> FP32, exact
@@ -39,13 +41,13 @@ __global__ void dequant_kernel(const uint8_t* __restrict__ q, const uint8_t* __r
 // The pointer table of moe_exl3.cuh from the layer's slots. An expert without a slot gets null pointers: a routed expert
 // that is not loaded faults at once and never reads another expert's weights.
 __global__ void table_kernel(const int32_t* __restrict__ slot_of_e, uint64_t w1, uint64_t s1, uint64_t w3, uint64_t s3, uint64_t w2, uint64_t s2,
-                             uint64_t* __restrict__ tab, int absent_ok)
+                             uint64_t* __restrict__ tab, int absent_ok, uint64_t stw, uint64_t sts)
 {
     const int e = threadIdx.x;
     if (e >= C::E) return;
     const int32_t s = slot_of_e[e];
     const bool on = s >= 0;
-    const uint64_t tw = (uint64_t) (on ? s : 0) * BW, ts = (uint64_t) (on ? s : 0) * BS;
+    const uint64_t tw = (uint64_t) (on ? s : 0) * stw, ts = (uint64_t) (on ? s : 0) * sts;
     const uint64_t v[9] = {w1 + tw, w3 + tw, w2 + tw, s1 + ts, s3 + ts, s2 + ts, s1 + ts + SUH_H, s3 + ts + SUH_H, s2 + ts + SUH_I};
     // absent_ok (a pass over some of the experts): the scales point at slot 0, so the transforms of rows without work read
     // valid memory (their results are never used); the weights stay null
@@ -110,7 +112,7 @@ int ds41_exl3_begin(const void* xq, const void* xs, int R, const int64_t* idx, c
     if (R < 1 || R > moex::CB) return 1;
     const SplitBuf b(ws, R); const long long n = (long long) R * C::H;
     dequant_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, st>>>((const uint8_t*) xq, (const uint8_t*) xs, b.x, n);
-    table_kernel<<<1, C::E, 0, st>>>(slots, (uint64_t) w1, (uint64_t) s1, (uint64_t) w3, (uint64_t) s3, (uint64_t) w2, (uint64_t) s2, b.tab[0], 1);
+    table_kernel<<<1, C::E, 0, st>>>(slots, (uint64_t) w1, (uint64_t) s1, (uint64_t) w3, (uint64_t) s3, (uint64_t) w2, (uint64_t) s2, b.tab[0], 1, g_tw, g_ts);
     split_pass(b, b.tab[0], R, idx, st);
     return (int) cudaGetLastError();
 }
@@ -121,13 +123,15 @@ int ds41_exl3_end(int R, const int64_t* idx, const float* rw, const void* w1, co
     if (R < 1 || R > moex::CB) return 1;
     const SplitBuf b(ws, R);
     for (int k = 1; k < 3; ++k)
-        table_kernel<<<1, C::E, 0, st>>>(k == 1 ? slots_late : slots_all, (uint64_t) w1, (uint64_t) s1, (uint64_t) w3, (uint64_t) s3, (uint64_t) w2, (uint64_t) s2, b.tab[k], k == 1);
+        table_kernel<<<1, C::E, 0, st>>>(k == 1 ? slots_late : slots_all, (uint64_t) w1, (uint64_t) s1, (uint64_t) w3, (uint64_t) s3, (uint64_t) w2, (uint64_t) s2, b.tab[k], k == 1, g_tw, g_ts);
     split_pass(b, b.tab[1], R, idx, st);
     const int warps = R * (C::H / 128);
     moex::klaunch<C>(moex::finish_combine_kernel<C>, (warps * 32 + 255) / 256, 256, st, b.part2, moex::gemv_cfg<C>(SLICES, R).s2, b.tab[2], R * C::TOPK, b.pairmap, b.pexp, rw,
                      add, y, R);
     return (int) cudaGetLastError();
 }
+// Whole experts [w1|s1|w3|s3|w2|s2], `stride` bytes apart (as in experts_exl3.bin). Before any launch or graph capture.
+void ds41_exl3_layout(size_t stride) { g_tw = g_ts = stride; }
 int ds41_exl3_gain(const void* descs, int n, void* s1, void* s3, void* s2, float gu, float gd, cudaStream_t st)
 {
     if (n > 0) gain_kernel<<<n, 256, 0, st>>>((const CopyDesc*) descs, (half*) s1, (half*) s3, (half*) s2, gu, gd);
@@ -146,7 +150,7 @@ int ds41_exl3_slot(const void* xq, const void* xs, int R, const int64_t* idx, co
     uint64_t* tab = (uint64_t*) p; p += al(11 * C::E * 8);
     const long long n = (long long) R * C::H;
     dequant_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, st>>>((const uint8_t*) xq, (const uint8_t*) xs, x, n);
-    table_kernel<<<1, C::E, 0, st>>>(slot_of_e, (uint64_t) w1, (uint64_t) s1, (uint64_t) w3, (uint64_t) s3, (uint64_t) w2, (uint64_t) s2, tab, 0);
+    table_kernel<<<1, C::E, 0, st>>>(slot_of_e, (uint64_t) w1, (uint64_t) s1, (uint64_t) w3, (uint64_t) s3, (uint64_t) w2, (uint64_t) s2, tab, 0, g_tw, g_ts);
     return moex::experts<C>(x, C::H, R, idx, rw, tab, add, y, p, SLICES, st, nullptr, 1 << C::KU);
 }
 }
