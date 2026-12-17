@@ -806,3 +806,66 @@ pub fn clamp_norm_test() {
     eprintln!("[ds41-clamp-test] worst bf16 mismatch rate {worst:.2e} ({})", if worst < 2e-3 { "PASS" } else { "FAIL" });
     assert!(worst < 2e-3, "ds41-clamp-test");
 }
+
+/// `ds41-kl make|compare <ckpt> <engram_hash.json> <set.json> <ref_dir>`: teacher-forced next-token distributions of a set
+/// of token sequences ([{name, group, ids}], each at most 4096 tokens, one forward per sequence). `make` writes the FP32
+/// logits to <ref_dir>/<name>.safetensors; `compare` reports KL(reference || this run) in nats, top-1 agreement, and the
+/// mean loss on the actual next token of both, per sequence, per group and overall, to <ref_dir>/compare-<tag>.json
+/// (DS41_KL_TAG, default "run"). The expert weights are the only difference meant to be measured: same engine, same inputs.
+pub fn kl(mode: &str, ckpt: &Path, hash: &Path, set: &Path, dir: &Path) {
+    assert!(mode == "make" || mode == "compare", "ds41-kl make|compare");
+    super::expert_cache::suppress_hot_save();
+    let _g = tch::no_grad_guard();
+    let tp = crate::tp::init_from_env();
+    crate::tp::set_tf32(false);
+    let dev = Device::Cuda(0);
+    let set: serde_json::Value = serde_json::from_reader(std::fs::File::open(set).expect("set.json")).unwrap();
+    let m = Model::load(ckpt, tp.rank, tp.world, usize::MAX, Some(hash), dev);
+    std::fs::create_dir_all(dir).unwrap();
+    let t0 = std::time::Instant::now();
+    // [positions, sum KL, top-1 agreements, sum ref loss, sum this loss, positions with a next token, max KL]
+    let mut groups: std::collections::BTreeMap<String, [f64; 7]> = Default::default();
+    let mut rows = Vec::new();
+    for s in set.as_array().expect("a list") {
+        let (name, group) = (s["name"].as_str().unwrap(), s["group"].as_str().unwrap());
+        let ids: Vec<i64> = s["ids"].as_array().unwrap().iter().map(|v| v.as_i64().unwrap()).collect();
+        let t = ids.len() as i64;
+        assert!((2..=4096).contains(&t), "{name}: {t} tokens");
+        let mut seq = m.new_seq((t + 255) / 256 * 256);
+        let x = m.forward(&mut seq, &ids, None);
+        let lg = m.logits(&x).to_kind(Kind::Float).contiguous();
+        assert_eq!(lg.size()[0], t, "{name}: a row per token");
+        assert!(bool::try_from(lg.isfinite().all()).unwrap(), "{name}: non-finite logits");
+        let file = dir.join(format!("{name}.safetensors"));
+        if mode == "make" {
+            Tensor::write_safetensors(&[("ids", &Tensor::from_slice(&ids)), ("logits", &lg.to_device(Device::Cpu))], &file).expect("write reference");
+            eprintln!("[ds41-kl] {name}: {t} tokens written ({:.1}s)", t0.elapsed().as_secs_f64());
+            continue;
+        }
+        let r: std::collections::HashMap<String, Tensor> = Tensor::read_safetensors(&file).expect("reference").into_iter().collect();
+        assert_eq!(Vec::<i64>::try_from(&r["ids"]).unwrap(), ids, "{name}: the reference is for other tokens");
+        let lp = r["logits"].to_device(dev).to_kind(Kind::Double).log_softmax(-1, Kind::Double);
+        let lq = lg.to_kind(Kind::Double).log_softmax(-1, Kind::Double);
+        let k = (lp.exp() * (&lp - &lq)).sum_dim_intlist([-1i64].as_slice(), false, Kind::Double);
+        let same = lp.argmax(-1, false).eq_tensor(&lq.argmax(-1, false)).to_kind(Kind::Double).sum(Kind::Double).double_value(&[]);
+        let next = Tensor::from_slice(&ids[1..]).to_device(dev).view([-1, 1]);
+        let nll = |l: &Tensor| -l.narrow(0, 0, t - 1).gather(1, &next, false).sum(Kind::Double).double_value(&[]);
+        let v = [t as f64, k.sum(Kind::Double).double_value(&[]), same, nll(&lp), nll(&lq), (t - 1) as f64, k.max().double_value(&[])];
+        for g in [group, "ALL"] {
+            let e = groups.entry(g.to_string()).or_insert([0.0; 7]);
+            for i in 0..6 { e[i] += v[i]; }
+            e[6] = e[6].max(v[6]);
+        }
+        rows.push(json!({"name": name, "group": group, "tokens": t, "kl": v[1] / v[0], "top1": v[2] / v[0], "loss_ref": v[3] / v[5], "loss": v[4] / v[5]}));
+    }
+    if mode == "compare" {
+        let mut out = serde_json::Map::new();
+        for (g, v) in &groups {
+            eprintln!("[ds41-kl] {g:>8}: {:>6} tokens, KL {:.4}, top-1 {:.2}%, loss {:.4} (reference {:.4}), worst KL {:.2}", v[0], v[1] / v[0], 100.0 * v[2] / v[0], v[4] / v[5], v[3] / v[5], v[6]);
+            out.insert(g.clone(), json!({"tokens": v[0], "kl": v[1] / v[0], "top1": v[2] / v[0], "loss_ref": v[3] / v[5], "loss": v[4] / v[5], "kl_max": v[6]}));
+        }
+        let tag = std::env::var("DS41_KL_TAG").unwrap_or_else(|_| "run".into());
+        std::fs::write(dir.join(format!("compare-{tag}.json")), serde_json::to_string_pretty(&json!({"groups": out, "sequences": rows})).unwrap()).unwrap();
+    }
+    eprintln!("[ds41-kl] {mode} done in {:.1}s", t0.elapsed().as_secs_f64());
+}

@@ -208,6 +208,7 @@ fn main() {
         Some("allreduce-latency") => tp::allreduce_latency_probe(Path::new(&args[2])),
         Some("pcache-golden") => pcache_golden::run(Path::new(&args[2])),
         Some("ds41-ckpt-test") => ds41::probe::ckpt_test(Path::new(&args[2]),&args[3],args[4].parse().expect("p"),args.get(5).map_or(4096,|v|v.parse().expect("len"))),
+        Some("ds41-kl") => ds41::probe::kl(&args[2],Path::new(&args[3]),Path::new(&args[4]),Path::new(&args[5]),Path::new(&args[6])),
         Some("ds41-golden") => ds41::probe::golden(Path::new(&args[2]),Path::new(&args[3]),&args[4],Path::new(&args[5]),args.get(6).map_or(4,|v|v.parse().expect("decode_tail"))),
         Some("ds41-serve") => ds41::serve::serve(Path::new(&args[2]),Path::new(&args[3]),Path::new(&args[4])),
         Some("ds41-shard") => ds41::shard::shard(Path::new(&args[2]),Path::new(&args[3]),args[4].parse().unwrap(),args[5].parse().unwrap()),
