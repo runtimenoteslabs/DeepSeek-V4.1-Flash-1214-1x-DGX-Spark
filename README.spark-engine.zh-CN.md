@@ -2,7 +2,7 @@
 
 # spark-engine
 
-[English](README.md)
+[English](README.spark-engine.md)
 
 一个为 **NVIDIA DGX Spark（GB10，aarch64，CUDA 13 / sm_121）** 从零写的推理引擎，用一套 OpenAI 兼容接口服务三个大型
 MoE 模型，带投机解码、支持 1M token 上下文：

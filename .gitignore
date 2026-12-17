@@ -6,3 +6,7 @@
 __pycache__/
 *.pyc
 .venv/
+/one-box/models/
+/one-box/logs/
+/one-box/rust/
+/one-box/tmp/

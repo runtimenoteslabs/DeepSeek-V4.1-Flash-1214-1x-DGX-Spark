@@ -1,7 +1,7 @@
 # Third-party software and models
 
 This repository contains only original code (MIT). The following are used at build or run time and are fetched or
-installed separately; none of their source is stored here.
+installed separately; none of their source is stored here, except DeepSeek's reference code in `one-box/refcheck/official/`.
 
 | Component | Use | License | How it is obtained |
 | --- | --- | --- | --- |
@@ -16,6 +16,7 @@ installed separately; none of their source is stored here.
 | `tiktoken` | Qwen4 front end: the official tokenizer's BPE core | MIT | pip |
 | `sympy` | DeepSeek Engram hash export (`reference/ds41/export_engram.py`, run by the checkpoint's own `inference/engram.py`) | BSD-3-Clause | pip |
 | DeepSeek-V4.1-Flash `encoding/encoding.py`, `inference/*.py` | prompt encoding of the DeepSeek front end; Engram hash export | MIT (part of the checkpoint) | loaded from the downloaded checkpoint at run time, not copied |
+| DeepSeek-V4.1-Flash-1214 `inference/*.py` | `one-box/refcheck/official/`, the reference for the correctness check | MIT (part of the checkpoint) | **copied into this repository** unchanged |
 | Qwen4-35B-A3B `encoding_qwen4.py`, `tiktoken.model`, `tokenizer_config.json` | prompt encoding and tokenization of the Qwen4 front end | Apache-2.0 (part of the checkpoint) | loaded from the downloaded checkpoint at run time, not copied |
 
 ## Models
