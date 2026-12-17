@@ -1100,6 +1100,9 @@ inline size_t smem_bytes(int H) { return (size_t)(TILE * DP + H * DP + 32 * TP) 
 } // namespace
 
 // shared memory needed for H heads (the caller falls back to the libtorch path when the device cannot give it)
+// heads per call: one box holds all 64 (world = 1); above 24 the launches run 16 heads at a time, in sequence, so the
+// shared memory and the [T, S, 32] workspace strides stay those of a 16-head pass
+constexpr int MAXH = 64;
 extern "C" size_t ds41_sparse_attn_smem(int H) { return smem_bytes(H > 24 ? 16 : H); }
 // workspace for the split path (T <= 16): T * 16 * (64 + H * 512) floats; ws = null disables the split
 extern "C" size_t ds41_sparse_attn_ws_bytes(int T, int H) { return T <= 16 ? (size_t)T * 16 * (64 + (size_t)H * D) * 4 : 0; }
@@ -1118,7 +1121,7 @@ static int sparse_attn_impl(const void* q, const void* a, int na, const void* b,
   // the pipelined MODE 0 tile loads (DS41_ATTN_PIPE=0 the one-tile-at-a-time loop; the same bits)
   static const bool pipe_on = !(std::getenv("DS41_ATTN_PIPE") && std::getenv("DS41_ATTN_PIPE")[0] == '0');
   pl.pipe = pipe_on;
-  if (T < 1 || H < 1 || H > 32 || K < 1) return 1;
+  if (T < 1 || H < 1 || H > MAXH || K < 1) return 1;
   const size_t sm = smem_bytes(H > 24 ? 16 : H);
   const int tiles = (K + TILE - 1) / TILE;
   const int S = (T <= 16 && ws) ? (tiles < 16 ? tiles : 16) : 1;
@@ -1212,7 +1215,7 @@ static int sparse_attn_multi_impl(const void* q, const Ds41AttnSeq* seqs, int ns
                                   void* oq = nullptr, void* os = nullptr) {
   static int sms = 0; if (!sms) cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0);
   static const bool fused_on = !(std::getenv("DS41_ATTN_FUSED") && std::getenv("DS41_ATTN_FUSED")[0] == '0');
-  if (!fused_on || (!ws && !host_out) || H < 1 || H > 32 || nseq < 1) return 2;
+  if (!fused_on || (!ws && !host_out) || H < 1 || H > MAXH || nseq < 1) return 2;
   Multi mt{};
   int T = 0, ctas = 0, smax = 1;
   for (int i = 0; i < nseq; ++i) {
@@ -1331,7 +1334,7 @@ extern "C" size_t ds41_mtp_window_attn_ws_bytes(int bsz, int blk, int H, int W) 
 }
 extern "C" int ds41_mtp_window_attn_causal(const void* q, const void* kv, const void* desc_dev, const float* sink, void* out,
                                            int bsz, int blk, int H, int W, float scale, void* ws, int prefix, cudaStream_t st) {
-  if (bsz < 1 || bsz > MTP_MAX_B || blk < 1 || H < 1 || H > 32 || (W + blk + TILE - 1) / TILE > MAXT) return 2;
+  if (bsz < 1 || bsz > MTP_MAX_B || blk < 1 || H < 1 || H > MAXH || (W + blk + TILE - 1) / TILE > MAXT) return 2;
   const int T = bsz * blk;
   const int tiles_max = (W + blk + TILE - 1) / TILE;
   const size_t sm = smem_bytes(H > 24 ? 16 : H);

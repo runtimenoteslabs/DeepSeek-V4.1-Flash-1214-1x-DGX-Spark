@@ -5,7 +5,7 @@ set -euo pipefail
 for v in ${!GLM53_@}; do unset "$v"; done
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 rank=${1:?rank 0, 1 or 2}; socket=${2:?socket path}; master=${3:?address of rank 0}; world=${4:-${DS41_WORLD:-3}}
-[[ $world == 2 || $world == 3 ]] || { echo "DS41_WORLD must be 2 or 3 (got $world)" >&2; exit 1; }
+[[ $world == 1 || $world == 2 || $world == 3 ]] || { echo "DS41_WORLD must be 1, 2 or 3 (got $world)" >&2; exit 1; }
 # The launcher forwards explicit numeric tuning overrides after each rank loads spark.env.
 for setting in "${@:5}"; do
   [[ $setting =~ ^DS41_[A-Z0-9_]+= ]] || { echo "invalid DS41 setting" >&2; exit 2; }
@@ -16,8 +16,9 @@ source "$SPARK_HOME/scripts/env.sh"
 export GLM53_TP_RANK=$rank GLM53_TP_WORLD=$world GLM53_MASTER_ADDR=$master GLM53_MASTER_PORT=${DS41_MASTER_PORT:-29961}
 # TP2 mode enables cold-expert NVMe S2 streaming cache + split prefill/verify + 1M KV headroom by default;
 # TP3 keeps all routed experts RAM-resident unless DS41_EXPERT_CACHE=1 is explicitly set in spark.env.
-if [[ $world == 2 ]]; then
-  shards=${DS41_SHARDS_TP2:-${DS41_SHARDS:?}}
+if [[ $world == 1 || $world == 2 ]]; then
+  if [[ $world == 1 ]]; then shards=${DS41_SHARDS_TP1:?}; DS41_EXPERT_CACHE_S2=${DS41_EXPERT_CACHE_S2:-0} DS41_KV_TOKENS=${DS41_KV_TOKENS:-131072}
+  else shards=${DS41_SHARDS_TP2:-${DS41_SHARDS:?}}; fi
   # First-deploy hot-list seeding: copy read-only 60 KiB seed if local hot_experts.bin is missing
   seed_hot=${DS41_HOT_SEED:-}
   ckpt=${DS41_CKPT:-}
@@ -68,7 +69,8 @@ else
 fi
 # transport: every collective goes over the engine's N-way RDMA (subnet-paired links); no NCCL group (GLM53_TP_NCCL=0:
 # the ranks meet at rank 0's TCP store over the direct links). GLM53_TP_NCCL=1 (debugging) needs SPARK_TP3_IFNAME.
-export GLM53_TP_NCCL=${GLM53_TP_NCCL:-0} NCCL_IB_DISABLE=1 GLM53_RDMA_ARN_INIT=1 GLM53_RDMA_AR=1
+export GLM53_TP_NCCL=${GLM53_TP_NCCL:-0} NCCL_IB_DISABLE=1
+[[ $world == 1 ]] || export GLM53_RDMA_ARN_INIT=1 GLM53_RDMA_AR=1   # one box: no transport
 if [[ -n ${SPARK_TP3_IFNAME:-} ]]; then export NCCL_SOCKET_IFNAME=$SPARK_TP3_IFNAME; fi
 # prefill: RDMA row reduce-scatter / all-gather depth 12 in flight, the communication stream at the highest priority,
 # MoE down-projection output buffer up to 2048 MiB on TP3 (16384-row chunks in one pass) / 1024 MiB on TP2, combine fused into scatter

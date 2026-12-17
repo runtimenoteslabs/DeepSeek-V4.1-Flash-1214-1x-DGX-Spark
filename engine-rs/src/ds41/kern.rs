@@ -886,7 +886,9 @@ pub fn hc_post_pre_sum(xs: &[&Tensor], res: &Tensor, post: &Tensor, comb: &Tenso
     (y, pre_out)
 }
 
-/// Sparse attention (shim/ds41_attn.cu), same contract as ops::sparse_attn for H <= 32 heads (BF16 output); `kv2`
+/// Local heads the sparse-attention kernels take per call (shim/ds41_attn.cu MAXH): all 64 on one box.
+const ATTN_MAX_HEADS: i64 = 64;
+/// Sparse attention (shim/ds41_attn.cu), same contract as ops::sparse_attn for H <= 64 heads (BF16 output); `kv2`
 /// (optional) is a second pool addressed by indices >= kv rows (read in place, no concatenation). None when the kernel
 /// cannot run (more heads, or the device refused the shared memory).
 pub fn sparse_attn(q: &Tensor, kv: &Tensor, kv2: Option<&Tensor>, idx: &Tensor, sink: &Tensor, scale: f64) -> Option<Tensor> {
@@ -911,7 +913,7 @@ pub fn sparse_attn_into_raq(q: &Tensor, pools: [Option<&Tensor>; 3], window: Opt
     let (t, h, d) = (q.size()[0], q.size()[1], q.size()[2]);
     let w = window.map_or(0, |x| x.0);
     let k = w + idx.size()[1];
-    if h > 32 || d != 512 || k == 0 { return None; }
+    if h > ATTN_MAX_HEADS || d != 512 || k == 0 { return None; }
     let q = q.to_kind(Kind::BFloat16).contiguous();
     let p: Vec<Option<Tensor>> = pools.iter().map(|p| p.map(|x| x.to_kind(Kind::BFloat16).contiguous())).collect();
     let rows = |i: usize| p[i].as_ref().map_or(0, |x| x.size()[0] as i32);
@@ -946,7 +948,7 @@ pub fn sparse_attn_into_raq_q8(q: &Tensor, pools: [Option<&Tensor>; 3], window: 
     let (t, h, d) = (q.size()[0], q.size()[1], q.size()[2]);
     let w = window.map_or(0, |x| x.0);
     let k = w + idx.size()[1];
-    if h > 32 || d != 512 || k == 0 || !oq.is_contiguous() || !os.is_contiguous() || oq.kind() != Kind::Uint8 || os.kind() != Kind::Uint8 || oq.size() != [t, h * d] || os.size() != [t, h * d / 32] {
+    if h > ATTN_MAX_HEADS || d != 512 || k == 0 || !oq.is_contiguous() || !os.is_contiguous() || oq.kind() != Kind::Uint8 || os.kind() != Kind::Uint8 || oq.size() != [t, h * d] || os.size() != [t, h * d / 32] {
         return false;
     }
     let q = q.to_kind(Kind::BFloat16).contiguous();
@@ -983,7 +985,7 @@ pub fn sparse_attn_multi(q: &Tensor, seqs: &[(&Tensor, &Tensor, Option<&Tensor>,
 pub fn sparse_attn_multi_raq(q: &Tensor, seqs: &[(&Tensor, &Tensor, Option<&Tensor>, &Tensor, i64, i64)], w: i64, pos: &Tensor, sink: &Tensor, scale: f64, out: &Tensor, freqs: Option<&Tensor>) -> bool {
     let (t, h, d) = (q.size()[0], q.size()[1], q.size()[2]);
     let bf = |x: &Tensor| x.kind() == Kind::BFloat16 && x.is_contiguous();
-    if d != 512 || h > 32 || t > 16 || !bf(q) || !bf(out) || out.size() != q.size() || pos.kind() != Kind::Int64 || !pos.is_contiguous() { return false; }
+    if d != 512 || h > ATTN_MAX_HEADS || t > 16 || !bf(q) || !bf(out) || out.size() != q.size() || pos.kind() != Kind::Int64 || !pos.is_contiguous() { return false; }
     if seqs.iter().any(|(a, b, c, i, _, _)| !bf(a) || !bf(b) || c.is_some_and(|c| !bf(c)) || i.kind() != Kind::Int64 || !i.is_contiguous()) { return false; }
     if seqs.iter().map(|s| s.1.size()[0]).sum::<i64>() != t { return false; }
     let desc = attn_descs(seqs, w);
@@ -1018,7 +1020,7 @@ pub fn sparse_attn_multi_tree(q: &Tensor, seqs: &[(&Tensor, &Tensor, Option<&Ten
 pub fn sparse_attn_multi_tree_raq(q: &Tensor, seqs: &[(&Tensor, &Tensor, Option<&Tensor>, &Tensor, i64, i64, Option<&[[u8; 16]]>)], w: i64, pos: &Tensor, sink: &Tensor, scale: f64, out: &Tensor, freqs: Option<&Tensor>) -> bool {
     let (t, h, d) = (q.size()[0], q.size()[1], q.size()[2]);
     let bf = |x: &Tensor| x.kind() == Kind::BFloat16 && x.is_contiguous();
-    if d != 512 || h > 32 || t > 16 || !bf(q) || !bf(out) || out.size() != q.size() || pos.kind() != Kind::Int64 || !pos.is_contiguous() { return false; }
+    if d != 512 || h > ATTN_MAX_HEADS || t > 16 || !bf(q) || !bf(out) || out.size() != q.size() || pos.kind() != Kind::Int64 || !pos.is_contiguous() { return false; }
     if seqs.iter().any(|(a, b, c, i, _, _, _)| !bf(a) || !bf(b) || c.is_some_and(|c| !bf(c)) || i.kind() != Kind::Int64 || !i.is_contiguous()) { return false; }
     if seqs.iter().map(|s| s.1.size()[0]).sum::<i64>() != t { return false; }
     let desc = attn_descs_tree(seqs, w);
@@ -1089,7 +1091,7 @@ pub fn mtp_window_attn_ws_bytes(bsz: i64, blk: i64, h: i64, w: i64) -> i64 {
 #[allow(clippy::too_many_arguments)]
 pub fn mtp_window_attn_causal_dev(q: &Tensor, kv: &Tensor, desc_dev: *const std::ffi::c_void, sink: &Tensor, out: &Tensor, bsz: i64, blk: i64, w: i64, scale: f64, ws: Option<&Tensor>, prefix: i32) -> bool {
     let (t, h, d) = (q.size()[0], q.size()[1], q.size()[2]);
-    if t != bsz * blk || d != 512 || h > 32 || !q.is_contiguous() || q.kind() != Kind::BFloat16 || !kv.is_contiguous() || kv.kind() != Kind::BFloat16 || !out.is_contiguous() || out.kind() != Kind::BFloat16 {
+    if t != bsz * blk || d != 512 || h > ATTN_MAX_HEADS || !q.is_contiguous() || q.kind() != Kind::BFloat16 || !kv.is_contiguous() || kv.kind() != Kind::BFloat16 || !out.is_contiguous() || out.kind() != Kind::BFloat16 {
         return false;
     }
     let sink = sink.to_kind(Kind::Float).contiguous();
@@ -1156,7 +1158,7 @@ pub fn sparse_attn_multi_dev_raq(q: &Tensor, seqs: &[(&Tensor, &Tensor, Option<&
 pub fn sparse_attn_multi_raq_q8(q: &Tensor, seqs: &[(&Tensor, &Tensor, Option<&Tensor>, &Tensor, i64, i64)], w: i64, pos: &Tensor, sink: &Tensor, scale: f64, oq: &Tensor, os: &Tensor, freqs: &Tensor) -> bool {
     let (t, h, d) = (q.size()[0], q.size()[1], q.size()[2]);
     let bf = |x: &Tensor| x.kind() == Kind::BFloat16 && x.is_contiguous();
-    if d != 512 || h > 32 || t > 16 || !bf(q) || !oq.is_contiguous() || !os.is_contiguous() || oq.kind() != Kind::Uint8 || os.kind() != Kind::Uint8 || oq.size() != [t, h * d] || os.size() != [t, h * d / 32] || pos.kind() != Kind::Int64 || !pos.is_contiguous() { return false; }
+    if d != 512 || h > ATTN_MAX_HEADS || t > 16 || !bf(q) || !oq.is_contiguous() || !os.is_contiguous() || oq.kind() != Kind::Uint8 || os.kind() != Kind::Uint8 || oq.size() != [t, h * d] || os.size() != [t, h * d / 32] || pos.kind() != Kind::Int64 || !pos.is_contiguous() { return false; }
     if seqs.iter().any(|(a, b, c, i, _, _)| !bf(a) || !bf(b) || c.is_some_and(|c| !bf(c)) || i.kind() != Kind::Int64 || !i.is_contiguous()) { return false; }
     if seqs.iter().map(|s| s.1.size()[0]).sum::<i64>() != t { return false; }
     let desc = attn_descs(seqs, w);
@@ -2315,6 +2317,148 @@ pub fn attn_bench() {
         eprintln!("[ds41-attn-bench] rows {t} at {start}:{line}  {}", if versions.len() > 1 { if same { "bitwise equal" } else { "DIFFERENT" } } else { "" });
     }
     unsafe { ds41_attn_version(0) };
+}
+
+/// `ds41-onebox-attn-test`: every sparse-attention path the engine takes (prefill, split decode, multi-sequence, device
+/// descriptor, drafter window; BF16, fused inverse RoPE, MXFP8 output) at one box's 64 heads against the same rows run as
+/// two 32-head calls (a TP2 rank's shape). Must be bitwise equal, on every repeat, and no path may decline (a wrapper
+/// that declines makes the model fall back to the slow libtorch path without an error). Also the 64-head kernel against
+/// ops::sparse_attn (an independent dense implementation). Random data, no checkpoint.
+pub fn onebox_attn_test() {
+    let _g = tch::no_grad_guard();
+    let dev = tch::Device::Cuda(0);
+    tch::manual_seed(20261216);
+    let (w, d, scale) = (128i64, 512i64, 1.0 / (512f64).sqrt());
+    let reps: usize = std::env::var("REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(30);
+    let bf = |s: &[i64], a: f64| (Tensor::randn(s, (Kind::Float, dev)) * a).to_kind(Kind::BFloat16);
+    let same = |a: &Tensor, b: &Tensor| a.size() == b.size() && if a.kind() == Kind::Uint8 { a.equal(b) } else { a.view_dtype(Kind::Int16).equal(&b.view_dtype(Kind::Int16)) };
+    let half = |q: &Tensor, i: i64| q.narrow(1, 32 * i, 32).contiguous();
+    let sink = Tensor::randn([64], (Kind::Float, dev)) * 2.0;
+    let mut sinks = [sink.narrow(0, 0, 32).contiguous(), sink.narrow(0, 32, 32).contiguous()];
+    if std::env::var_os("SELFTEST_BREAK").is_some() { sinks.swap(0, 1); }   // negative control: the bitwise cases must fail
+    let fv: Vec<f32> = (0..32).map(|i| (1.0 / 10000f64.powf(2.0 * i as f64 / 64.0)) as f32).collect();
+    let freqs = Tensor::from_slice(&fv).to_device(dev);
+    let mut rng = 0x9e3779b97f4a7c15u64;
+    // [t, m] ascending random picks of 0..n (+ base), every 7th row with -1 in its last quarter
+    let mut picks = |t: i64, m: i64, n: i64, base: i64| -> Tensor {
+        let mut iv = vec![-1i64; (t * m) as usize];
+        for r in 0..t {
+            let mut all: Vec<i64> = (0..n).collect();
+            let c = m.min(n) as usize;
+            for i in 0..c { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; let j = i + (rng % (n as u64 - i as u64)) as usize; all.swap(i, j); }
+            all.truncate(if r % 7 == 3 { c * 3 / 4 } else { c });
+            all.sort();
+            for (j, &x) in all.iter().enumerate() { iv[(r * m) as usize + j] = base + x; }
+        }
+        Tensor::from_slice(&iv).to_device(dev).view([t, m])
+    };
+    let (mut cases, mut bad) = (0usize, 0usize);
+    let mut check = |name: String, full: &dyn Fn() -> Option<Vec<Tensor>>, split: &dyn Fn() -> Option<Vec<Tensor>>| {
+        cases += 1;
+        let (Some(a), Some(b)) = (full(), split()) else { bad += 1; eprintln!("[onebox-attn] DECLINED  {name}"); return; };
+        let mut ok = a.iter().zip(&b).all(|(x, y)| same(x, y));
+        let finite = a.iter().all(|x| x.kind() == Kind::Uint8 || x.to_kind(Kind::Float).isfinite().all().int64_value(&[]) == 1);
+        let mut first_bad = 0;
+        for r in 1..=reps { if !full().unwrap().iter().zip(&b).all(|(x, y)| same(x, y)) { ok = false; first_bad = r; break; } }
+        if !ok || !finite { bad += 1; eprintln!("[onebox-attn] DIFFERENT {name} (finite {finite}, repeat {first_bad})"); }
+    };
+    // 1. single sequence: split decode (t <= 16) and prefill, window only / short / full index lists
+    for t in [1i64, 2, 3, 4, 6, 8, 12, 16, 17, 64, 128, 300, 2048] {
+        for m in [0i64, 64, 512] {
+            let start = 4000i64;
+            let (q, ring, kv) = (bf(&[t, 64, d], 0.5), bf(&[w, d], 1.0), bf(&[t, d], 1.0));
+            let clen = start / 4;
+            let ckv = (m > 0).then(|| bf(&[clen, d], 1.0));
+            let pos = Tensor::arange_start(start, start + t, (Kind::Int64, dev));
+            let idx = if m > 0 { picks(t, m, clen, w + t) } else { Tensor::zeros([t, 0], (Kind::Int64, dev)) };
+            let pools = [Some(&ring), Some(&kv), ckv.as_ref()];
+            let win = Some((w, start, &pos));
+            for raq in [false, true] {
+                let r = || raq.then_some((&pos, &freqs));
+                check(format!("single t={t} idx={m} rope={raq}"),
+                    &|| sparse_attn_into_raq(&q, pools, win, 0, &idx, &sink, scale, None, r()).map(|x| vec![x]),
+                    &|| { let v: Option<Vec<Tensor>> = (0..2).map(|i| sparse_attn_into_raq(&half(&q, i), pools, win, 0, &idx, &sinks[i as usize], scale, None, r())).collect(); v.map(|v| vec![Tensor::cat(&v, 1)]) });
+            }
+            let q8 = |q: &Tensor, s: &Tensor| { let h = q.size()[1]; let (oq, os) = (Tensor::zeros([t, h * d], (Kind::Uint8, dev)), Tensor::zeros([t, h * d / 32], (Kind::Uint8, dev)));
+                sparse_attn_into_raq_q8(q, pools, win, 0, &idx, s, scale, &oq, &os, &pos, &freqs).then_some((oq, os)) };
+            check(format!("single t={t} idx={m} mxfp8"), &|| q8(&q, &sink).map(|(a, b)| vec![a, b]),
+                &|| { let (a, b) = (q8(&half(&q, 0), &sinks[0])?, q8(&half(&q, 1), &sinks[1])?); Some(vec![Tensor::cat(&[a.0, b.0], 1), Tensor::cat(&[a.1, b.1], 1)]) });
+        }
+    }
+    // 2. several sequences in one launch, and the same launch reading its descriptor from device memory
+    for ns in [vec![1i64], vec![3], vec![6], vec![16], vec![2, 2], vec![1, 6], vec![4, 4, 4], vec![4, 4, 4, 4]] {
+        for m in [64i64, 512] {
+            let t: i64 = ns.iter().sum();
+            let q = bf(&[t, 64, d], 0.5);
+            let seqs: Vec<(Tensor, Tensor, Tensor, Tensor, i64)> = ns.iter().enumerate().map(|(i, &n)| { let start = 3000 + 700 * i as i64; let clen = start / 4;
+                (bf(&[w, d], 1.0), bf(&[n, d], 1.0), bf(&[clen, d], 1.0), picks(n, m, clen, w + n), start) }).collect();
+            let pv: Vec<i64> = ns.iter().zip(&seqs).flat_map(|(&n, s)| (s.4..s.4 + n).collect::<Vec<_>>()).collect();
+            let pos = Tensor::from_slice(&pv).to_device(dev);
+            let refs: Vec<(&Tensor, &Tensor, Option<&Tensor>, &Tensor, i64, i64)> = seqs.iter().map(|s| (&s.0, &s.1, Some(&s.2), &s.3, s.4, 0)).collect();
+            let run = |q: &Tensor, s: &Tensor, f: Option<&Tensor>| { let o = Tensor::zeros(q.size(), (Kind::BFloat16, dev)); sparse_attn_multi_raq(q, &refs, w, &pos, s, scale, &o, f).then_some(o) };
+            let two = |f: Option<&Tensor>| { let (a, b) = (run(&half(&q, 0), &sinks[0], f)?, run(&half(&q, 1), &sinks[1], f)?); Some(vec![Tensor::cat(&[a, b], 1)]) };
+            for raq in [false, true] {
+                let f = raq.then_some(&freqs);
+                check(format!("multi {ns:?} idx={m} rope={raq}"), &|| run(&q, &sink, f).map(|x| vec![x]), &|| two(f));
+                check(format!("multi-dev {ns:?} idx={m} rope={raq}"), &|| {
+                    let mut buf = vec![0u8; attn_multi_bytes()];
+                    attn_multi_build(&refs, w, &pos, 64, &mut buf)?;
+                    let md = Tensor::from_slice(&buf).to_device(dev);
+                    let o = Tensor::zeros(q.size(), (Kind::BFloat16, dev));
+                    sparse_attn_multi_dev_raq(&q, &refs, w, &pos, &sink, scale, &o, md.data_ptr() as *const std::ffi::c_void, f);
+                    tch::Cuda::synchronize(0);
+                    Some(vec![o]) }, &|| two(f));
+            }
+            let q8 = |q: &Tensor, s: &Tensor| { let h = q.size()[1]; let (oq, os) = (Tensor::zeros([t, h * d], (Kind::Uint8, dev)), Tensor::zeros([t, h * d / 32], (Kind::Uint8, dev)));
+                sparse_attn_multi_raq_q8(q, &refs, w, &pos, s, scale, &oq, &os, &freqs).then_some((oq, os)) };
+            check(format!("multi {ns:?} idx={m} mxfp8"), &|| q8(&q, &sink).map(|(a, b)| vec![a, b]),
+                &|| { let (a, b) = (q8(&half(&q, 0), &sinks[0])?, q8(&half(&q, 1), &sinks[1])?); Some(vec![Tensor::cat(&[a.0, b.0], 1), Tensor::cat(&[a.1, b.1], 1)]) });
+        }
+    }
+    // 3. the drafter's window attention
+    for (bsz, blk) in [(1i64, 5i64), (1, 6), (2, 6), (4, 6)] {
+        let t = bsz * blk;
+        let (q, kv) = (bf(&[t, 64, d], 0.5), bf(&[t, d], 1.0));
+        let wins: Vec<Tensor> = (0..bsz).map(|_| bf(&[w, d], 1.0)).collect();
+        let nw: Vec<i32> = (0..bsz as i32).map(|i| 128 - 37 * i).collect();
+        let mut buf = vec![0u8; mtp_mid_desc_bytes()];
+        mtp_mid_desc_fill(&wins.iter().collect::<Vec<_>>(), &nw, &mut buf);
+        let md = Tensor::from_slice(&buf).to_device(dev);
+        for prefix in [0i32, 2, -2] { for with_ws in [true, false] {
+            let run = |q: &Tensor, s: &Tensor| { let h = q.size()[1]; let o = Tensor::zeros(q.size(), (Kind::BFloat16, dev));
+                let n = mtp_window_attn_ws_bytes(bsz, blk, h, w);
+                let ws = (with_ws && n > 0).then(|| Tensor::empty([n], (Kind::Uint8, dev)));
+                let ok = mtp_window_attn_causal_dev(q, &kv, md.data_ptr() as *const std::ffi::c_void, s, &o, bsz, blk, w, scale, ws.as_ref(), prefix);
+                tch::Cuda::synchronize(0);
+                ok.then_some(o) };
+            check(format!("drafter bsz={bsz} blk={blk} prefix={prefix} ws={with_ws}"), &|| run(&q, &sink).map(|x| vec![x]),
+                &|| { let (a, b) = (run(&half(&q, 0), &sinks[0])?, run(&half(&q, 1), &sinks[1])?); Some(vec![Tensor::cat(&[a, b], 1)]) });
+        } }
+    }
+    // 4. against the dense reference: the 64-head kernel must be as close to it as the 32-head one already was
+    for t in [6i64, 128] {
+        let (q, kv) = (bf(&[t, 64, d], 0.5), bf(&[2000, d], 1.0));
+        let idx = picks(t, 640, 2000, 0);
+        let f = |x: &Tensor| x.to_kind(Kind::Float);
+        let err = |a: &Tensor, b: &Tensor| ((f(a) - f(b)).abs().max() / f(b).abs().max()).double_value(&[]);
+        let r = super::ops::sparse_attn(&q, &kv, &idx, &sink, scale, 256);
+        let e64 = err(&sparse_attn(&q, &kv, None, &idx, &sink, scale).expect("64 heads"), &r);
+        let e32 = (0..2).map(|i| err(&sparse_attn(&half(&q, i), &kv, None, &idx, &sinks[i as usize], scale).expect("32 heads"), &half(&r, i))).fold(0.0, f64::max);
+        cases += 1;
+        if !(e64 <= 1.5 * e32 && e64 < 2e-2) { bad += 1; }
+        eprintln!("[onebox-attn] reference t={t}: max relative error 64 heads {e64:.2e}, 32 heads {e32:.2e}");
+    }
+    // 5. time of one call, 64 heads against 32
+    for t in [1i64, 6, 2048] {
+        let (q, ring, kv, ckv) = (bf(&[t, 64, d], 0.5), bf(&[w, d], 1.0), bf(&[t, d], 1.0), bf(&[1000, d], 1.0));
+        let pos = Tensor::arange_start(4000, 4000 + t, (Kind::Int64, dev));
+        let idx = picks(t, 512, 1000, w + t);
+        let time = |q: &Tensor, s: &Tensor| { let f = || sparse_attn_into(q, [Some(&ring), Some(&kv), Some(&ckv)], Some((w, 4000, &pos)), 0, &idx, s, scale, None).expect("attn");
+            for _ in 0..5 { let _ = f(); } tch::Cuda::synchronize(0); let t0 = std::time::Instant::now(); for _ in 0..50 { let _ = f(); } tch::Cuda::synchronize(0); t0.elapsed().as_secs_f64() * 1e6 / 50.0 };
+        eprintln!("[onebox-attn] time t={t}: 64 heads {:.1} us, 32 heads {:.1} us", time(&q, &sink), time(&half(&q, 0), &sinks[0]));
+    }
+    eprintln!("[onebox-attn] {} cases, {} repeats each, {} failed: {}", cases, reps, bad, if bad == 0 { "PASS" } else { "FAIL" });
+    if bad > 0 { std::process::exit(1); }
 }
 
 /// `ds41-gemm-bench`: prefill FP8 GEMM (fp8_gemm_mx, BF16 out) on the TP3 rank shapes of a 4k CED prefill: time

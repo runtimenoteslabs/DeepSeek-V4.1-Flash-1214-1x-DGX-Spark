@@ -6,7 +6,8 @@
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 world=${1:-${DS41_WORLD:-3}}   # an argument wins over spark.env
-[[ $world == 2 || $world == 3 ]] || { echo "DS41_WORLD must be 2 or 3 (got $world)" >&2; exit 1; }
+[[ $world == 1 || $world == 2 || $world == 3 ]] || { echo "DS41_WORLD must be 1, 2 or 3 (got $world)" >&2; exit 1; }
+[[ $world != 1 ]] || MASTERS=(127.0.0.1)
 # Keep custom API aliases. Infer only the official directory names.
 ckpt=${DS41_CKPT:?}
 if [[ ${ckpt%/} == */DeepSeek-V4.1-Flash-1214 ]]; then
@@ -40,7 +41,7 @@ for ((r = world - 1; r >= 1; r--)); do
 done
 rm -f /tmp/spark-ds41-rank0.log
 nohup bash "$here/ds41-rank.sh" 0 "$socket" "${MASTERS[0]}" "$world" "${tuning[@]}" > /tmp/spark-ds41-rank0.log 2>&1 < /dev/null &
-wait "${launches[@]}"
+(( ${#launches[@]} == 0 )) || wait "${launches[@]}"
 ready=/tmp/spark-ds41-ready.$SPARK_PORT; rm -f "$ready"
 vision=$([[ ${DS41_VISION:-1} == 1 ]] && echo on || echo off)
 GLM53_SERVE_MAX_SEQS=${DS41_SERVE_STORES:-4} nohup "$py" "$here/ds41_server.py" --socket "$socket" --model-dir "${DS41_CKPT:?}" \
