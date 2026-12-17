@@ -444,7 +444,7 @@ impl Model {
             posv.extend(s.pos..s.pos + blk);
         }
         let pos = super::kern::upload_i64(&posv, dev);
-        let e = self.embed(&super::kern::upload_i64(&ids, dev));                        // [R, dim]
+        let e = self.embed_ids(&ids);                        // [R, dim]
         if graph_on() && draft_graph_on() && self.draft_debug.borrow().is_none() {
             let out = self.mtp_draft_graph(seqs, &e, &pos, toks, temps, seeds);
             static CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1111,7 +1111,7 @@ impl Model {
             prev_d5.push(d1[b][blk - 1]);
         }
         let pos_now = super::kern::upload_i64(&posv, dev);
-        let e = self.embed(&super::kern::upload_i64(&ids, dev));
+        let e = self.embed_ids(&ids);
         let r = (bsz * blk2) as i64;
 
         let prefix: i32 = match std::env::var("DS41_CHAIN2_MASK").as_deref() {

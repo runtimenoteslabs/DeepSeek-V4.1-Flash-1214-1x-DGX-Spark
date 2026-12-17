@@ -49,9 +49,30 @@ __global__ void table_kernel(const int32_t* __restrict__ slot_of_e, uint64_t w1,
     tab[9 * C::E + e] = on ? C::KU : 0;
     tab[10 * C::E + e] = C::I;
 }
+// DS41_EXL3_GAIN: the output scales (svh, fp16) of freshly copied experts times a constant, gate / up and down separately
+struct CopyDesc { const void* src; int32_t slot; int32_t pad; };   // expert_cache.rs ExpertCopyDesc
+__global__ void gain_kernel(const CopyDesc* __restrict__ d, half* __restrict__ s1, half* __restrict__ s3, half* __restrict__ s2, float gu, float gd)
+{
+    const size_t o = (size_t) d[blockIdx.x].slot * (BS / 2);
+    for (int i = threadIdx.x; i < C::H; i += blockDim.x)
+    {
+        if (i < C::I)
+        {
+            half *a = s1 + o + C::H + i, *b = s3 + o + C::H + i;
+            *a = __float2half_rn(__half2float(*a) * gu); *b = __float2half_rn(__half2float(*b) * gu);
+        }
+        half* c = s2 + o + C::I + i;
+        *c = __float2half_rn(__half2float(*c) * gd);
+    }
+}
 }  // namespace
 
 extern "C" {
+int ds41_exl3_gain(const void* descs, int n, void* s1, void* s3, void* s2, float gu, float gd, cudaStream_t st)
+{
+    if (n > 0) gain_kernel<<<n, 256, 0, st>>>((const CopyDesc*) descs, (half*) s1, (half*) s3, (half*) s2, gu, gd);
+    return (int) cudaGetLastError();
+}
 // bytes of one matrix in the pool (trellis; suh + svh), checked against the store at load
 void ds41_exl3_sizes(size_t* bw, size_t* bs) { *bw = BW; *bs = BS; }
 size_t ds41_exl3_ws_bytes(int R) { return al((size_t) R * C::H * 4) + al(11 * C::E * 8) + moex::ws_bytes<C>(R, SLICES); }

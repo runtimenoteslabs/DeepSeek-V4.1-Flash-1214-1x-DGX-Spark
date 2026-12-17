@@ -186,6 +186,8 @@ fn c12_lookup(w: &Tensor) -> Option<C12Parts> {
     let key = (w.data_ptr() as usize, w.size()[0], w.size()[1]);
     c12_map().lock().unwrap().get(&key).map(|p| [p[0].shallow_clone(), p[1].shallow_clone(), p[2].shallow_clone(), p[3].shallow_clone(), p[4].shallow_clone(), p[5].shallow_clone()])
 }
+/// Whether a C12 coding of `w` is registered.
+pub fn c12_has(w: &Tensor) -> bool { c12_lookup(w).is_some() }
 /// Encode a BF16 [n, k] weight for `bf16_gemv` (n % 16 == 0, k % 256 == 0, contiguous; others are skipped) and prove
 /// at load that every decoded weight equals its BF16 bits. Returns the coded bytes (0 when skipped).
 pub fn c12_register(w: &Tensor) -> i64 {

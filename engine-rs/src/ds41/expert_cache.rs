@@ -49,6 +49,7 @@ struct ExpertCopyDesc {
 
 extern "C" {
     fn ds41_exl3_sizes(bw: *mut usize, bs: *mut usize);
+    fn ds41_exl3_gain(descs: *const std::ffi::c_void, n: i32, s1: *mut std::ffi::c_void, s3: *mut std::ffi::c_void, s2: *mut std::ffi::c_void, gu: f32, gd: f32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_scatter_expert_slots(
         descs: *const std::ffi::c_void,
         n: i32,
@@ -137,6 +138,19 @@ pub fn split_prefill_on() -> bool {
 pub fn exl3_on() -> bool {
     static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *E.get_or_init(|| std::env::var("DS41_EXPERT_EXL3").is_ok_and(|v| v == "1"))
+}
+
+/// `DS41_EXL3_GAIN=gate_up,down` (default off): the EXL3 experts' output scales times these constants as they enter the
+/// cache. Squared-error-optimal 2-bit rounding shrinks the weights (0.93x here, exl3/gain_check.py).
+fn exl3_gain() -> Option<(f32, f32)> {
+    static E: std::sync::OnceLock<Option<(f32, f32)>> = std::sync::OnceLock::new();
+    *E.get_or_init(|| {
+        let v = std::env::var("DS41_EXL3_GAIN").ok().filter(|v| !v.is_empty())?;
+        let p: Vec<f32> = v.split(',').map(|x| x.trim().parse().expect("DS41_EXL3_GAIN=gate_up,down")).collect();
+        assert!(p.len() == 2 && p.iter().all(|g| (0.5..2.0).contains(g)), "DS41_EXL3_GAIN=gate_up,down");
+        eprintln!("[ds41-excache] EXL3 output gain: gate / up {}, down {}", p[0], p[1]);
+        Some((p[0], p[1]))
+    })
 }
 
 /// Lossless 2-bit S2 scale compression for the expert cache pool (`DS41_EXPERT_CACHE_S2`, default 1 if s2 store exists).
@@ -1771,6 +1785,10 @@ impl ExpertCache {
             }
         };
         assert_eq!(rc, 0, "ds41_scatter_expert_slots");
+        if let (true, PoolStorage::Raw { s1, s3, s2, .. }, Some((gu, gd))) = (self.meta.is_exl3, &self.pool, exl3_gain()) {
+            let rc = unsafe { ds41_exl3_gain(descs.as_ptr().cast(), copies.len() as i32, s1.data_ptr(), s3.data_ptr(), s2.data_ptr(), gu, gd, rs_current_stream()) };
+            assert_eq!(rc, 0, "ds41_exl3_gain");
+        }
         let ev = super::kern::Event::new();
         ev.record();
         g.desc_events[di] = Some(ev);

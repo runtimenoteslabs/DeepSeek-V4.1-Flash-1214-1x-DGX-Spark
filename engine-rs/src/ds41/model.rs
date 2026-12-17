@@ -608,6 +608,10 @@ pub struct Model {
     pub tables: Checkpoint,
     pub dev: Device,
     pub(super) embed: Tensor,          // [v1-v0, dim] BF16, this rank's vocabulary rows
+    /// DS41_EMBED_HOST=1 (one box): `embed` is empty and the rows come from the checkpoint's mapped file (embed_rows_host).
+    embed_host: bool,
+    /// DS41_HEAD_FREE=1: `head` names freed BF16 memory; only its C12 coding is read (logits_local in 16-row calls).
+    head_freed: bool,
     pub(super) head: Tensor,           // [v1-v0, dim] BF16 (used in FP32)
     pub(super) norm: Tensor,
     pub layers: Vec<Layer>,
@@ -859,7 +863,8 @@ impl Model {
         let tables_open = std::thread::spawn(move || { let t = Checkpoint::open(&src, dev); let x = side(&t); (t, x) });
         let fp4 = fp4_table(dev);
         let t0 = std::time::Instant::now();
-        let embed = ck.rows("embed.weight", sp.v0, sp.v1 - sp.v0, Kind::BFloat16);
+        let embed_host = world == 1 && dev.is_cuda() && std::env::var("DS41_EMBED_HOST").is_ok_and(|v| v == "1");
+        let embed = if embed_host { Tensor::empty([0, c.dim], (Kind::BFloat16, Device::Cpu)) } else { ck.rows("embed.weight", sp.v0, sp.v1 - sp.v0, Kind::BFloat16) };
         let head = ck.rows("head.weight", sp.v0, sp.v1 - sp.v0, Kind::BFloat16);
         let norm = ck.get("norm.weight", Kind::BFloat16);
         let hash = engram_hash.map(engram::Hash::load);
@@ -949,6 +954,26 @@ impl Model {
                 eprintln!("[ds41] encoder wo_b peers gathered (world={nw}, {enc} layers, max_k={max_k}) in {:.0}ms", t_wb.elapsed().as_secs_f64() * 1e3);
             }
         }
+        // DS41_HEAD_FREE=1: every reader of the BF16 head after this point goes through its verified-exact C12 coding, which
+        // is found by the source's address and shape; a view without storage keeps both while the 1.3 GB go back.
+        let head_freed = dev.is_cuda() && super::kern::c12_has(&head) && (head4.is_some() || head8.is_some() || mtp.is_none())
+            && std::env::var("DS41_HEAD_FREE").is_ok_and(|v| v == "1");
+        let head = if head_freed {
+            let v = unsafe { Tensor::from_blob(head.data_ptr() as *const u8, &head.size(), &head.stride(), head.kind(), dev) };
+            drop(head);
+            v
+        } else { head };
+        if use_cache {   // load-time scratch the allocator still holds goes back before the expert cache measures free memory
+            extern "C" { fn rs_empty_cache(); }
+            tch::Cuda::synchronize(0);
+            let (a0, r0) = crate::tp::graph::memory();
+            unsafe { rs_empty_cache() };
+            let (a1, r1) = crate::tp::graph::memory();
+            eprintln!("[ds41] before the expert cache: allocated {:.2} GiB, reserved {:.2} -> {:.2} GiB (embedding rows from {}, BF16 head {})",
+                a1 as f64 / (1u64 << 30) as f64, r0 as f64 / (1u64 << 30) as f64, r1 as f64 / (1u64 << 30) as f64,
+                if embed_host { "the file" } else { "the GPU" }, if head_freed { "freed" } else { "kept" });
+            let _ = a0;
+        }
         let expert_cache = use_cache.then(|| super::expert_cache::ExpertCache::open(ckpt, rank, world, dev));
         let pred_mlps = if use_cache {
             if let Ok(pdir) = std::env::var("DS41_EXPERT_PREDICTOR") {
@@ -1004,7 +1029,7 @@ impl Model {
                 }
             }
         }
-        let model = Model { c, sp, ck, tables, dev, embed, head, norm, layers, hash, fp4, graph: std::cell::RefCell::new(HashMap::new()), graph_clock: std::cell::Cell::new(0), mtp, head8, head4,
+        let model = Model { c, sp, ck, tables, dev, embed, embed_host, head_freed, head, norm, layers, hash, fp4, graph: std::cell::RefCell::new(HashMap::new()), graph_clock: std::cell::Cell::new(0), mtp, head8, head4,
                 head_c6, head_ws: std::cell::RefCell::new(None),
                 last_hidden: std::cell::RefCell::new(None), draft_debug: std::cell::RefCell::new(None), draft_q: std::cell::RefCell::new(None),
                 mtp_graphs: std::cell::RefCell::new(HashMap::new()),
@@ -1022,7 +1047,7 @@ impl Model {
             let l0 = &model.layers[0];
             for off in (0..(v1 - v0)).step_by(chunk) {
                 let n = chunk.min(v1 - v0 - off) as i64;
-                let em = model.embed.narrow(0, off as i64, n);
+                let em = if model.embed_host { model.embed_rows_host(&(off as i64..off as i64 + n).collect::<Vec<_>>()) } else { model.embed.narrow(0, off as i64, n) };
                 let x0 = rmsn(&em, &l0.ffn_norm, model.c.norm_eps);
                 let (top, wts) = model.moe_route(&l0.moe, &x0);
                 let _ = l0_ids.narrow(0, (v0 + off) as i64, n).copy_(&top.to_kind(Kind::Float));
@@ -1438,11 +1463,36 @@ impl Model {
 
     /// Embedding of `ids` [T] (vocabulary rows of this rank, summed across ranks).
     pub(super) fn embed(&self, ids: &Tensor) -> Tensor { self.embed_vis(ids, None, false) }
+    /// `embed` of ids the caller holds on the host: the same rows; with DS41_EMBED_HOST no id is read back from the device.
+    pub(super) fn embed_ids(&self, ids: &[i64]) -> Tensor {
+        if self.embed_host { self.embed_rows_host(ids) } else { self.embed(&super::kern::upload_i64(ids, self.dev)) }
+    }
+    /// The embedding rows [T, dim] BF16 copied from the original checkpoint's mapping (page cache / SSD, 10 KB a row)
+    /// and uploaded; zero rows for ids outside the vocabulary (image placeholders), as the device lookup gives.
+    fn embed_rows_host(&self, ids: &[i64]) -> Tensor {
+        let w = self.tables.bytes("embed.weight");
+        let row = self.c.dim as usize * 2;
+        assert_eq!(w.len(), row * self.c.vocab as usize, "embed.weight");
+        let mut buf = vec![0u8; ids.len() * row];
+        for (i, &id) in ids.iter().enumerate() {
+            if id >= 0 && id < self.c.vocab { let o = id as usize * row; buf[i * row..(i + 1) * row].copy_from_slice(&w[o..o + row]); }
+        }
+        let t = if crate::tp::graph::capturing() { Tensor::from_slice(&buf).to_device(self.dev) }
+            else if buf.len() <= 1 << 20 { super::kern::staged_upload(&buf, self.dev) } else { super::kern::staged_upload_big(&buf, self.dev) };
+        t.view_dtype(Kind::BFloat16).view([ids.len() as i64, self.c.dim])
+    }
     /// `embed` with image rows (rank 0: chunk offsets, rows [k, dim] FP32) written before the sum: a salted placeholder
     /// is outside every rank's vocabulary slice, so every rank holds zeros there and the sum is the image row.
     /// `has_img` MUST be derived identically on every rank (e.g. salted placeholders in `ids`), never from `vis.is_some()`
     /// (which is true on rank 0 only), so every rank issues the exact same collective wire format.
     pub(super) fn embed_vis(&self, ids: &Tensor, vis: Option<(Vec<i64>, Tensor)>, has_img: bool) -> Tensor {
+        if self.embed_host {
+            let e = self.embed_rows_host(&Vec::<i64>::try_from(ids.to_device(Device::Cpu)).unwrap());
+            let Some((offs, r)) = vis else { return e };
+            let mut e = e.to_kind(Kind::Float);
+            let _ = e.index_copy_(0, &Tensor::from_slice(&offs).to_device(self.dev), &r);
+            return bf16(e);
+        }
         if !has_img && vis.is_none() && ops_fused() && self.embed.kind() == Kind::BFloat16 && self.embed.is_contiguous() {
             if ids.size()[0] <= 64 {
                 let eb = super::kern::embed_slice_b16(&self.embed, ids, self.sp.v0, self.sp.v1 - self.sp.v0);
@@ -1484,7 +1534,7 @@ impl Model {
     /// This rank's vocabulary slice [T, v1 - v0] of the logits (the head's rows of this rank).
     pub fn logits_local(&self, x: &Tensor) -> Tensor {
         let m = x.size()[0];
-        if gemv_on() && m <= 64 {
+        if self.head_freed || (gemv_on() && m <= 64) {
             // (16-row chunks also under DS41_GEMV32: one 17..32-row call of the head is FMA-bound, slower than 16 + rest,
             // ds41-kernel-test w32 24 rows 3390 vs 3120 us)
             let parts: Vec<Tensor> = (0..m).step_by(16).map(|r| super::kern::bf16_gemv(&x.narrow(0, r, 16.min(m - r)), &self.head)).collect();
@@ -1831,7 +1881,7 @@ impl Model {
         let hashes: Vec<Vec<Vec<i64>>> = seqs.iter_mut().zip(ids).map(|(s, r)| self.push_hashes(s, r)).collect();
         let flat: Vec<i64> = ids.iter().flatten().copied().collect();
         if let Some(cache) = &self.expert_cache { cache.prefetch_layer0_tokens(&flat); }
-        let e = self.embed(&super::kern::upload_i64(&flat, dev));                  // [R, dim]
+        let e = self.embed_ids(&flat);                  // [R, dim]
         let engram_layers: Vec<usize> = self.hash.as_ref().map_or(vec![], |h| h.layer_ids.iter().copied().filter(|l| self.layers.iter().any(|x| x.id == *l)).collect());
         // the engram rows of every engram layer gathered (host) on background threads from here on, so the reads overlap
         // this call's set-up and the layers before them (engram_rows takes them; the same bytes)
@@ -2715,7 +2765,7 @@ impl Model {
         }).collect();
         let flat: Vec<i64> = trees.iter().flat_map(|t| t.ids.iter().copied()).collect();
         if let Some(cache) = &self.expert_cache { cache.prefetch_layer0_tokens(&flat); }
-        let e = self.embed(&super::kern::upload_i64(&flat, dev));
+        let e = self.embed_ids(&flat);
         let engram_layers: Vec<usize> = self.hash.as_ref().map_or(vec![], |h| h.layer_ids.iter().copied().filter(|l| self.layers.iter().any(|x| x.id == *l)).collect());
         static EA_TREE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let eng_async = *EA_TREE.get_or_init(|| std::env::var("DS41_ENGRAM_ASYNC").map_or(true, |v| v != "0"));
