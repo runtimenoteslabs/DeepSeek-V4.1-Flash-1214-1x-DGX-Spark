@@ -167,6 +167,11 @@ fn io_uring_mode() -> u8 {
     static E: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *E.get_or_init(|| std::env::var("DS41_EXPERT_IO_URING").ok().and_then(|v| v.parse().ok()).filter(|v| *v <= 2).unwrap_or(0))
 }
+/// Issue the next layer's predicted reads before waiting for this layer's (`DS41_EXPERT_PF_EARLY`, default 0).
+fn pf_early_on() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| std::env::var("DS41_EXPERT_PF_EARLY").is_ok_and(|v| v == "1"))
+}
 /// Prefetched experts in flight at once on the ring outside prompt chunks (`DS41_EXPERT_URING_PF`, default 2; they can't be cancelled).
 fn uring_prefetch_cap() -> usize {
     static E: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -2496,6 +2501,19 @@ impl ExpertCache {
                 let take = remaining.len().min(BATCH);
                 let batch: Vec<usize> = remaining.drain(..take).collect();
                 let mut cur_pending = g.io.submit_demand_batch(&batch, &mut ready);
+                // DS41_EXPERT_PF_EARLY=1: the next layer's predicted reads go out as soon as this layer's last demand read is
+                // queued, behind it, instead of after it has landed (the SSD then works on both while the GPU waits anyway)
+                if pf_early_on() && remaining.is_empty() {
+                    if let Some((nl, pred, wts, rows)) = next_pred {
+                        if prefetch_s1_on() && nl < self.meta.n_layers && !pred.is_empty() && rows <= 64 {
+                            let keys = self.select_prefetch_keys_locked(&g, nl, pred, wts, rows, None, 0.0, Some((layer, &uniq)));
+                            if !keys.is_empty() {
+                                let n = g.io.enqueue_prefetch(&keys, false);
+                                g.stats.prefetch_issued += n as u64;
+                            }
+                        }
+                    }
+                }
                 loop {
                     let next_pending = if !remaining.is_empty() {
                         let avail = g.io.free_buf_count();
@@ -2554,6 +2572,7 @@ impl ExpertCache {
                 }
             }
         }
+        // (after an early issue this call tops up what the in-flight cap left out; keys already in flight are skipped)
         if !pkeys.is_empty() && !(adapt_pf_on() && g.io.demand_busy()) {
             let n = g.io.enqueue_prefetch(&pkeys, false);
             g.stats.prefetch_issued += n as u64;
