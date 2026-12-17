@@ -80,7 +80,7 @@ fn main() {
     let nv: Vec<String> = ["-O3", "-std=c++17", "-Xcompiler", "-fPIC", "--fmad=false"].iter().map(|s| s.to_string())
         .chain([format!("-gencode=arch=compute_{arch},code=sm_{arch}")]).collect();
     let nvcc = format!("{cuda}/bin/nvcc");
-    let kernels = ["mhc","kda","gemv","latent","fp8","dataflow","kda_conv_chain","kda_correction","dsa_index","draft_selector","draft_conv","shared_gu","rdma_ar","rdma_arn","rdma_big","fp8_big","l2pf","c12","draft_head4","draft_q4","qwen_exl3","qwen_gdn","qwen_qsa","qwen_moe","qwen_hc","qwen_hcx","qwen_ple","qwen_f16","qwen_q8","glm_moe","ablate","spx","ds41","ds41_moe","ds41_hc","ds41_attn","ds41_ops","ds41_mx","bf16_gemv","fp8_b128","bf16_gemm","sampling","vit_attn"];
+    let kernels = ["mhc","kda","gemv","latent","fp8","dataflow","kda_conv_chain","kda_correction","dsa_index","draft_selector","draft_conv","shared_gu","rdma_ar","rdma_arn","rdma_big","fp8_big","l2pf","c12","draft_head4","draft_q4","qwen_exl3","qwen_gdn","qwen_qsa","qwen_moe","qwen_hc","qwen_hcx","qwen_ple","qwen_f16","qwen_q8","glm_moe","ablate","spx","ds41","ds41_moe","ds41_hc","ds41_attn","ds41_ops","ds41_mx","ds41_exl3","bf16_gemv","fp8_b128","bf16_gemm","sampling","vit_attn"];
     let mut jobs: Vec<(String, Vec<String>, String, String)> = Vec::new();
     for src in ["shim/shim.cpp", "shim/lt.cpp", "shim/host_pin.cpp", "shim/vmm.cpp", "shim/ds41_uring.cpp"] {
         jobs.push(("c++".into(), cxx.clone(), src.into(), cached_object(src, &cxx, hh)));

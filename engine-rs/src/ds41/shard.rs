@@ -190,3 +190,47 @@ pub fn shard_experts_mx(dir: &Path) {
               t0.elapsed().as_secs_f64(), dir.join("experts_mx.bin").display(),
               (c.n_layers * ne * stride_bytes) as f64 / (1u64 << 30) as f64, stride_bytes);
 }
+
+/// `ds41-exl3-store <exl3_dir> <shard_dir>`: the routed experts of a 2.0 bpw EXL3 checkpoint (`mcg` codebook, tensors
+/// `layers.L.ffn.experts.E.{w1,w3,w2}.{trellis,suh,svh,mcg}`) as one 4 KiB-aligned store next to the shard
+/// (`experts_exl3.bin` + `.json`) for the expert cache with DS41_EXPERT_EXL3=1. Expert (l, e) is
+/// `[trellis | suh | svh]` of w1, w3, w2: the raw store's `[w1|s1|w3|s3|w2|s2]` with suh + svh in the place of the scales.
+/// Every tensor's type, shape and codebook tag is checked; bytes are copied unchanged.
+pub fn exl3_store(src: &Path, dir: &Path) {
+    use std::io::Write;
+    let t0 = std::time::Instant::now();
+    let c = Cfg::load(dir);
+    let ck = Checkpoint::open(src, Device::Cpu);
+    let (h, i, ne) = (c.dim, c.inter, c.n_experts as usize);
+    assert!(h % 128 == 0 && i % 128 == 0, "EXL3 works in blocks of 128");
+    let (bw, bs) = ((h * i / 4) as usize, (2 * (h + i)) as usize);
+    let expert_bytes = 3 * (bw + bs);
+    let stride_bytes = expert_bytes.div_ceil(4096) * 4096;
+    let tmp = dir.join("experts_exl3.bin.tmp");
+    let mut out = std::io::BufWriter::with_capacity(16 << 20, std::fs::File::create(&tmp).expect("create experts_exl3.bin.tmp"));
+    let pad = vec![0u8; stride_bytes - expert_bytes];
+    for l in 0..c.n_layers {
+        for e in 0..ne {
+            for (m, kin, kout) in [("w1", h, i), ("w3", h, i), ("w2", i, h)] {
+                let p = format!("layers.{l}.ffn.experts.{e}.{m}");
+                for (n, dtype, shape) in [("trellis", "I16", vec![kin / 16, kout / 16, 32]), ("suh", "F16", vec![kin]), ("svh", "F16", vec![kout])] {
+                    let k = format!("{p}.{n}");
+                    let t = ck.info(&k);
+                    assert!(t.dtype == dtype && t.shape == shape, "{k}: {} {:?}, expected {dtype} {shape:?}", t.dtype, t.shape);
+                    out.write_all(ck.bytes(&k)).expect("write experts_exl3.bin");
+                }
+                let tag = ck.bytes(&format!("{p}.mcg"));
+                assert_eq!(tag, 0xCBAC1FEDu32.to_le_bytes(), "{p}: not the mcg codebook");
+            }
+            out.write_all(&pad).expect("write experts_exl3.bin");
+        }
+        if l % 8 == 7 || l + 1 == c.n_layers { eprintln!("[ds41-exl3-store] layers ..{} written ({:.0}s)", l + 1, t0.elapsed().as_secs_f64()); }
+    }
+    out.into_inner().expect("flush experts_exl3.bin").sync_all().expect("sync experts_exl3.bin");
+    std::fs::rename(&tmp, dir.join("experts_exl3.bin")).expect("rename experts_exl3.bin");
+    let info = json!({"n_layers": c.n_layers, "n_experts": ne, "inter": i, "dim": h, "bw": bw, "bs": bs, "expert_bytes": expert_bytes,
+        "stride_bytes": stride_bytes, "rank": 0, "world": 1, "format": "exl3_mcg_2bit_v1", "source": src.canonicalize().unwrap().to_string_lossy()});
+    std::fs::write(dir.join("experts_exl3.json"), serde_json::to_string_pretty(&info).unwrap()).unwrap();
+    eprintln!("[ds41-exl3-store] done in {:.0}s -> {} ({:.2} GiB, stride {stride_bytes} B)", t0.elapsed().as_secs_f64(),
+              dir.join("experts_exl3.bin").display(), (c.n_layers * ne * stride_bytes) as f64 / (1u64 << 30) as f64);
+}

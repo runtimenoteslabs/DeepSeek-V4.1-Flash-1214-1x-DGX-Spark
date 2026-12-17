@@ -48,6 +48,7 @@ struct ExpertCopyDesc {
 }
 
 extern "C" {
+    fn ds41_exl3_sizes(bw: *mut usize, bs: *mut usize);
     fn ds41_scatter_expert_slots(
         descs: *const std::ffi::c_void,
         n: i32,
@@ -128,7 +129,14 @@ pub fn prefetch_s2_on() -> bool {
 /// Split-MoE prefill (run cached hot experts on GPU first while NVMe reads cold experts in parallel).
 pub fn split_prefill_on() -> bool {
     static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *E.get_or_init(|| std::env::var("DS41_EXPERT_SPLIT_PREFILL").map_or(true, |v| v != "0"))
+    *E.get_or_init(|| !exl3_on() && std::env::var("DS41_EXPERT_SPLIT_PREFILL").map_or(true, |v| v != "0"))
+}
+
+/// 2-bit EXL3 experts (`DS41_EXPERT_EXL3=1`, default off): the cache reads `experts_exl3.bin` (`ds41-exl3-store`) and the
+/// routed experts run on shim/ds41_exl3.cu. One box only. The split hot / cold passes are off: those kernels take whole calls.
+pub fn exl3_on() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| std::env::var("DS41_EXPERT_EXL3").is_ok_and(|v| v == "1"))
 }
 
 /// Lossless 2-bit S2 scale compression for the expert cache pool (`DS41_EXPERT_CACHE_S2`, default 1 if s2 store exists).
@@ -194,7 +202,7 @@ fn probation_slots() -> usize {
 /// Split-MoE during multi-row speculative verify (`DS41_EXPERT_SPLIT_VERIFY`, default 1; 0 keeps pure graph s3b).
 pub fn split_verify_on() -> bool {
     static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *E.get_or_init(|| std::env::var("DS41_EXPERT_SPLIT_VERIFY").map_or(true, |v| v != "0"))
+    *E.get_or_init(|| !exl3_on() && std::env::var("DS41_EXPERT_SPLIT_VERIFY").map_or(true, |v| v != "0"))
 }
 
 /// Minimum verify row count to activate Split-MoE overlap (`DS41_EXPERT_SPLIT_MIN_ROWS`, default 1).
@@ -301,6 +309,7 @@ fn mem_available() -> i64 {
 #[derive(Clone, Debug)]
 pub struct ExpertsMxMeta {
     pub is_s2: bool,
+    pub is_exl3: bool,
     pub n_layers: usize,
     pub n_experts: usize,
     pub inter: i64,
@@ -321,13 +330,14 @@ pub struct ExpertsMxMeta {
 impl ExpertsMxMeta {
     pub fn load(dir: &Path) -> Self {
         let s2_p = dir.join("experts_mx_s2.json");
-        if cache_s2_on() && s2_p.exists() {
+        if !exl3_on() && cache_s2_on() && s2_p.exists() {
             let v: serde_json::Value = serde_json::from_reader(
                 File::open(&s2_p).unwrap_or_else(|e| panic!("open {}: {e}", s2_p.display())),
             )
             .expect("parse experts_mx_s2.json");
             return Self {
                 is_s2: true,
+                is_exl3: false,
                 n_layers: v["n_layers"].as_u64().unwrap() as usize,
                 n_experts: v["n_experts"].as_u64().unwrap() as usize,
                 inter: v["inter"].as_i64().unwrap(),
@@ -345,13 +355,14 @@ impl ExpertsMxMeta {
                 stride_bytes: v["stride_bytes"].as_u64().unwrap() as usize,
             };
         }
-        let p = dir.join("experts_mx.json");
+        let p = dir.join(if exl3_on() { "experts_exl3.json" } else { "experts_mx.json" });
         let v: serde_json::Value = serde_json::from_reader(
-            File::open(&p).unwrap_or_else(|e| panic!("open {}: {e} (run `spark-engine ds41-shard-experts-mx {}` first)", p.display(), dir.display())),
+            File::open(&p).unwrap_or_else(|e| panic!("open {}: {e} (make it first: ds41-shard-experts-mx, or ds41-exl3-store for DS41_EXPERT_EXL3=1, {})", p.display(), dir.display())),
         )
         .expect("parse experts_mx.json");
         Self {
             is_s2: false,
+            is_exl3: exl3_on(),
             n_layers: v["n_layers"].as_u64().unwrap() as usize,
             n_experts: v["n_experts"].as_u64().unwrap() as usize,
             inter: v["inter"].as_i64().unwrap(),
@@ -1368,7 +1379,7 @@ impl ExpertCache {
     pub fn open(dir: &Path, rank: usize, world: usize, dev: Device) -> Self {
         let t0 = Instant::now();
         let meta = ExpertsMxMeta::load(dir);
-        let bin_path = dir.join(if meta.is_s2 { "experts_mx_s2.bin" } else { "experts_mx.bin" });
+        let bin_path = dir.join(if meta.is_exl3 { "experts_exl3.bin" } else if meta.is_s2 { "experts_mx_s2.bin" } else { "experts_mx.bin" });
         let total_experts = meta.n_layers * meta.n_experts;
 
         // Determine target slot count from remaining memory after resident weights + DSpark + Vision + C12
@@ -1403,6 +1414,11 @@ impl ExpertCache {
         };
         assert!(slots >= meta.n_experts, "expert cache slots {slots} < one layer ({})", meta.n_experts);
 
+        if meta.is_exl3 {
+            let (mut bw, mut bs) = (0usize, 0usize);
+            unsafe { ds41_exl3_sizes(&mut bw, &mut bs) };
+            assert!(world == 1 && meta.bw == bw && meta.bs == bs && meta.expert_bytes == 3 * (bw + bs), "experts_exl3.json does not match the EXL3 kernels");
+        }
         let io = IoCoordinator::new(&bin_path, meta.stride_bytes, io_threads());
         let pool_gib = (slots * meta.expert_bytes) as f64 / (1u64 << 30) as f64;
         eprintln!(
@@ -1410,7 +1426,7 @@ impl ExpertCache {
             100.0 * slots as f64 / total_experts as f64,
             pool_gib,
             meta.expert_bytes as f64 / (1u64 << 20) as f64,
-            if meta.is_s2 { "S2" } else { "raw" },
+            if meta.is_exl3 { "EXL3 2-bit" } else if meta.is_s2 { "S2" } else { "raw" },
             io.backend_label(),
             if prefetch_on() { "on" } else { "off" },
             if coact_on() { "on" } else { "off" },
@@ -1706,9 +1722,10 @@ impl ExpertCache {
 
     pub fn pool_ptrs(&self) -> super::kern::CachePoolPtrs {
         match &self.pool {
-            PoolStorage::Raw { w1, s1, w3, s3, w2, s2 } => super::kern::CachePoolPtrs::Raw([
-                w1.data_ptr(), s1.data_ptr(), w3.data_ptr(), s3.data_ptr(), w2.data_ptr(), s2.data_ptr(),
-            ]),
+            PoolStorage::Raw { w1, s1, w3, s3, w2, s2 } => {
+                let p = [w1.data_ptr() as *const std::ffi::c_void, s1.data_ptr(), w3.data_ptr(), s3.data_ptr(), w2.data_ptr(), s2.data_ptr()];
+                if self.meta.is_exl3 { super::kern::CachePoolPtrs::Exl3(p) } else { super::kern::CachePoolPtrs::Raw(p) }
+            }
             PoolStorage::S2 { w1, d1, c1, r1, w3, d3, c3, r3, w2, d2, c2, r2 } => super::kern::CachePoolPtrs::S2 {
                 w1: w1.data_ptr(), d1: d1.data_ptr(), c1: c1.data_ptr(), r1: r1.data_ptr(),
                 w3: w3.data_ptr(), d3: d3.data_ptr(), c3: c3.data_ptr(), r3: r3.data_ptr(),

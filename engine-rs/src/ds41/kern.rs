@@ -37,6 +37,12 @@ extern "C" {
     fn ds41_bf16_gemv_mx(x: *const std::ffi::c_void, w: *const std::ffi::c_void, y: *mut f32, m: i32, n: i32, k: i32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_moe_mx_ws_bytes(r: i32, i: i32, topk: i32, e: i32) -> usize;
     fn ds41_moe_mx_set_s2(on: i32);
+    fn ds41_exl3_ws_bytes(r: i32) -> usize;
+    #[allow(clippy::too_many_arguments)]
+    fn ds41_exl3_slot(xq: *const std::ffi::c_void, xs: *const std::ffi::c_void, r: i32, idx: *const i64, rw: *const f32,
+                      w1: *const std::ffi::c_void, s1: *const std::ffi::c_void, w3: *const std::ffi::c_void, s3: *const std::ffi::c_void,
+                      w2: *const std::ffi::c_void, s2: *const std::ffi::c_void, slot_of_e: *const i32, add: *const f32, y: *mut f32,
+                      ws: *mut std::ffi::c_void, st: *mut std::ffi::c_void) -> i32;
     fn rs_lt_rows_find(w: *const f32, full: i32, n: i32, k: i32, verbose: i32) -> i32;
     fn rs_lt_rows_mm(x: *const f32, w: *const f32, y: *mut f32, full: i32, m: i32, n: i32, k: i32) -> i32;
     fn rs_lt_bf16_f32_warm(n: i32, k: i32) -> i32;
@@ -1978,6 +1984,8 @@ pub fn moe_mx_q(xq: &Tensor, xs: &Tensor, idx: &Tensor, rw: &Tensor, w: [&Tensor
 #[derive(Clone, Copy)]
 pub enum CachePoolPtrs {
     Raw([*const std::ffi::c_void; 6]),
+    /// 2-bit EXL3 experts (shim/ds41_exl3.cu): trellis and suh + svh of w1, w3, w2, one row per slot.
+    Exl3([*const std::ffi::c_void; 6]),
     S2 {
         w1: *const std::ffi::c_void, d1: *const std::ffi::c_void, c1: *const std::ffi::c_void, r1: *const std::ffi::c_void,
         w3: *const std::ffi::c_void, d3: *const std::ffi::c_void, c3: *const std::ffi::c_void, r3: *const std::ffi::c_void,
@@ -1985,9 +1993,29 @@ pub enum CachePoolPtrs {
     },
 }
 
+/// The routed experts of `moe_mx_q_slot` from 2-bit EXL3 weights: y [R, 5120] FP32, same inputs, same slot order of the sum.
+#[allow(clippy::too_many_arguments)]
+fn moe_exl3_slot(xq: &Tensor, xs: &Tensor, idx: &Tensor, rw: &Tensor, p: [*const std::ffi::c_void; 6], slot_of_e: &Tensor, i: i64, e: i64, add: Option<&Tensor>) -> Tensor {
+    let r = xq.size()[0];
+    assert!(i == 2304 && e == 384 && idx.size()[1] == 6 && xq.size()[1] == 5120, "EXL3 experts: one box, 384 experts, top-6 (got {i} {e} {:?})", idx.size());
+    let (xq, xs) = (xq.contiguous(), xs.contiguous());
+    let idx = idx.to_kind(Kind::Int64).contiguous();
+    let rw = rw.to_kind(Kind::Float).contiguous();
+    let add = add.map(|a| a.to_kind(Kind::Float).contiguous());
+    let y = Tensor::empty([r, 5120], (Kind::Float, xq.device()));
+    let ws = Tensor::empty([unsafe { ds41_exl3_ws_bytes(r as i32) } as i64], (Kind::Uint8, xq.device()));
+    let rc = unsafe {
+        ds41_exl3_slot(xq.data_ptr(), xs.data_ptr(), r as i32, idx.data_ptr() as *const i64, rw.data_ptr() as *const f32, p[0], p[1], p[2], p[3], p[4], p[5],
+                       slot_of_e.data_ptr() as *const i32, add.as_ref().map_or(std::ptr::null(), |a| a.data_ptr() as *const f32), y.data_ptr() as *mut f32,
+                       ws.data_ptr(), rs_current_stream())
+    };
+    assert_eq!(rc, 0, "ds41_exl3_slot");
+    y
+}
 /// `moe_mx_q` reading experts from a global GPU expert cache pool indexed by `slot_of_e [E]` Int32 (Raw or S2 scales).
 #[allow(clippy::too_many_arguments)]
 pub fn moe_mx_q_slot(xq: &Tensor, xs: &Tensor, idx: &Tensor, rw: &Tensor, pool: CachePoolPtrs, slot_of_e: &Tensor, i: i64, e: i64, add: Option<&Tensor>) -> Tensor {
+    if let CachePoolPtrs::Exl3(p) = pool { return moe_exl3_slot(xq, xs, idx, rw, p, slot_of_e, i, e, add); }
     let r = xq.size()[0];
     let topk = idx.size()[1];
     let (xq, xs) = (xq.contiguous(), xs.contiguous());
@@ -1999,6 +2027,7 @@ pub fn moe_mx_q_slot(xq: &Tensor, xs: &Tensor, idx: &Tensor, rw: &Tensor, pool: 
     let add_p = add.as_ref().map_or(std::ptr::null(), |a| a.data_ptr() as *const f32);
     let rc = unsafe {
         match pool {
+            CachePoolPtrs::Exl3(_) => unreachable!("handled above"),
             CachePoolPtrs::Raw(p) => ds41_moe_mx_slot(
                 xq.data_ptr(), xs.data_ptr(), r as i32, idx.data_ptr() as *const i64, rw.data_ptr() as *const f32,
                 p[0], p[1], p[2], p[3], p[4], p[5], slot_of_e.data_ptr() as *const i32, i as i32,
@@ -2017,6 +2046,7 @@ pub fn moe_mx_q_slot(xq: &Tensor, xs: &Tensor, idx: &Tensor, rw: &Tensor, pool: 
 /// `moe_mx_q_rows` reading experts from a global GPU expert cache pool indexed by `slot_of_e [E]` Int32 (Raw or S2 scales).
 #[allow(clippy::too_many_arguments)]
 pub fn moe_mx_q_rows_slot(xq: &Tensor, xs: &Tensor, idx: &Tensor, rw: &Tensor, pool: CachePoolPtrs, slot_of_e: &Tensor, i: i64, e: i64, want_y: bool) -> Option<MoeRows> {
+    if matches!(pool, CachePoolPtrs::Exl3(_)) { return None; }
     let r = xq.size()[0];
     let topk = idx.size()[1];
     if unsafe { ds41_moe_mx_col_passes(r as i32, topk as i32, e as i32) } != 1 { return None; }
@@ -2027,6 +2057,7 @@ pub fn moe_mx_q_rows_slot(xq: &Tensor, xs: &Tensor, idx: &Tensor, rw: &Tensor, p
     let ws = Tensor::empty([unsafe { ds41_moe_mx_ws_bytes(r as i32, i as i32, topk as i32, e as i32) } as i64], (Kind::Uint8, xq.device()));
     let rc = unsafe {
         match pool {
+            CachePoolPtrs::Exl3(_) => unreachable!("handled above"),
             CachePoolPtrs::Raw(p) => ds41_moe_mx_slot(
                 xq.data_ptr(), xs.data_ptr(), r as i32, idx.data_ptr() as *const i64, rw.data_ptr() as *const f32,
                 p[0], p[1], p[2], p[3], p[4], p[5], slot_of_e.data_ptr() as *const i32, i as i32,
@@ -2055,6 +2086,7 @@ pub fn moe_mx_slot_graph(xq: &Tensor, xs: &Tensor, idx: &Tensor, rw: &Tensor, ys
 /// Returns `None` if `col_passes > 1` (large prefill chunks fall back to FP32 `moe_mx_q_slot`).
 #[allow(clippy::too_many_arguments)]
 pub fn moe_mx_q_slot_b16(xq: &Tensor, xs: &Tensor, idx: &Tensor, rw: &Tensor, pool: CachePoolPtrs, slot_of_e: &Tensor, i: i64, e: i64, add: Option<&Tensor>) -> Option<Tensor> {
+    if matches!(pool, CachePoolPtrs::Exl3(_)) { return None; }
     let r = xq.size()[0];
     let topk = idx.size()[1];
     if unsafe { ds41_moe_mx_col_passes(r as i32, topk as i32, e as i32) } != 1 { return None; }
@@ -2067,6 +2099,7 @@ pub fn moe_mx_q_slot_b16(xq: &Tensor, xs: &Tensor, idx: &Tensor, rw: &Tensor, po
     let add_p = add.as_ref().map_or(std::ptr::null(), |a| a.data_ptr() as *const f32);
     let rc = unsafe {
         match pool {
+            CachePoolPtrs::Exl3(_) => unreachable!("handled above"),
             CachePoolPtrs::Raw(p) => ds41_moe_mx_slot(
                 xq.data_ptr(), xs.data_ptr(), r as i32, idx.data_ptr() as *const i64, rw.data_ptr() as *const f32,
                 p[0], p[1], p[2], p[3], p[4], p[5], slot_of_e.data_ptr() as *const i32, i as i32,
