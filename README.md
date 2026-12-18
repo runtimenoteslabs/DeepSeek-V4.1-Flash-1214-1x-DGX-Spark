@@ -19,15 +19,14 @@ The engine and scripts to run [DeepSeek-V4.1-Flash-1214](https://huggingface.co/
 You need:
 
 - a GB10 machine with CUDA 13.0 and Python 3.12, nothing else on the GPU and no desktop session
-- about 820 GB of free disk, of which the 2-bit download (154 GB) can be deleted afterwards
+- about 360 GB of free disk
 - an SSD that reads at about 10 GB/s
 
 ```bash
 git clone https://github.com/runtimenoteslabs/DeepSeek-V4.1-Flash-1214-1x-DGX-Spark
 cd DeepSeek-V4.1-Flash-1214-1x-DGX-Spark/one-box
 ./1-build.sh                  # 17 minutes on my machine
-./2-download.sh               # 664 GB, resumes and verifies every checksum
-./3-convert.sh                # 5 minutes, writes 151 GB
+./2-download.sh converted     # 354 GB, resumes and verifies every checksum
 sudo ./ssd-latency.sh on      # 1 to 2% faster until reboot, "keep" is permanent, "unkeep" undoes it
 ./serve.sh start              # OpenAI-compatible API on http://127.0.0.1:8888/v1
 ./test.sh ask                 # checks that it works
@@ -36,6 +35,13 @@ sudo ./ssd-latency.sh on      # 1 to 2% faster until reboot, "keep" is permanent
 ```
 
 The API has no password and listens on localhost only.
+
+`converted` gets the 2-bit files from [Hugging Face](https://huggingface.co/runtimenoteslabs/DeepSeek-V4.1-Flash-1214-2bit-1x-DGX-Spark) (151 GB) and the lookup tables from DeepSeek's checkpoint (203 GB). To convert the weights yourself, run these instead. They need about 820 GB of free disk, of which the 2-bit download (154 GB) can be deleted afterwards:
+
+```bash
+./2-download.sh               # 664 GB
+./3-convert.sh                # 5 minutes, writes 151 GB
+```
 
 ## Speed
 
